@@ -9579,8 +9579,16 @@ fn check_ending_killed(context: *Context) !void {
         "--events-dir", fail_events, "--min-drive", "0",
     });
     try events_plain(context, fail_events);
+    // Hidden: a start that ran its code (fails_start, then its exit 1) with no exit of its own
+    // reported, per timeline. A start killed before it ran (the composer's last, begun just
+    // before the eventually command's kill: one of 4 timelines once timing moved, run 2026-11-28)
+    // was killed: its report is right. Before, every killed `fails` counted as hidden.
     const fail_script = try std.fmt.allocPrint(arena,
-        \\cd {s}; cat branch-*.jsonl | grep -c '"command":"fails","killed":true'; cat branch-*.jsonl | grep -c '"command":"fails","status":1'
+        \\cd {s}; hidden=0; judged=0
+        \\for t in branch-*.jsonl; do
+        \\  started=$(grep -c '"event":"fails_start"' $t); exited=$(grep -c '"event":"command_exit","details":{{"command":"fails","status":1' $t)
+        \\  judged=$((judged+exited)); [ $started -gt $exited ] && hidden=$((hidden+started-exited))
+        \\done; echo "$hidden $judged"
     , .{fail_events});
     const fail_counted = try run_kept(context, &.{ "sh", "-c", fail_script });
     var fail_words = std.mem.tokenizeAny(u8, fail_counted.stdout, " \n");
