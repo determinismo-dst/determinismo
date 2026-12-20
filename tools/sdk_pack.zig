@@ -26,6 +26,11 @@ pub fn main(init: std.process.Init) !void {
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
+        // Skip local Cargo/build output directories when packing sdk/ or services/.
+        if (std.mem.startsWith(u8, entry.path, "target/") or
+            std.mem.indexOf(u8, entry.path, "/target/") != null or
+            std.mem.endsWith(u8, entry.path, "/Cargo.lock") or
+            std.mem.eql(u8, entry.path, "Cargo.lock")) continue;
         try entries.append(arena, .{ .path = try arena.dupe(u8, entry.path), .file = null });
     }
     for (argv[3..]) |argument| {

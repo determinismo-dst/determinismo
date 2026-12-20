@@ -1278,11 +1278,12 @@ fn mutant_build(context: Context, node: *const schema.Node, build: schema.Build)
 /// (`COPY --from=determinismo-sdk go /sdk`), so an image gets the SDK of the platform that builds
 /// it, wherever its Dockerfile lives (the examples' own repository: docs/PLAN.md, the split).
 const sdk_tar = @embedFile("sdk_tar");
+const services_tar = @embedFile("services_tar");
 
-/// The carried SDK as a directory: extracted once into the cache, named by its content.
-fn sdk_context(context: Context) ![]const u8 {
-    const name = try std.fmt.allocPrint(context.arena, "{x:0>16}", .{std.hash.Wyhash.hash(0, sdk_tar)});
-    const directory = try path_join(context, &.{ context.cache, "sdk", name });
+/// A carried tar archive as a directory: extracted once into the cache, named by its content.
+fn tar_context(context: Context, kind: []const u8, archive: []const u8) ![]const u8 {
+    const name = try std.fmt.allocPrint(context.arena, "{x:0>16}", .{std.hash.Wyhash.hash(0, archive)});
+    const directory = try path_join(context, &.{ context.cache, kind, name });
     if (exists(context, directory)) return directory;
     const cwd = std.Io.Dir.cwd();
     // Beside it, then renamed: a builder beside this one never sees half of it.
@@ -1291,7 +1292,7 @@ fn sdk_context(context: Context) ![]const u8 {
     {
         var dir = try cwd.openDir(context.io, staging, .{});
         defer dir.close(context.io);
-        var reader: std.Io.Reader = .fixed(sdk_tar);
+        var reader: std.Io.Reader = .fixed(archive);
         try std.tar.extract(context.io, dir, &reader, .{});
     }
     cwd.rename(staging, cwd, directory, context.io) catch |err| {
@@ -1300,6 +1301,16 @@ fn sdk_context(context: Context) ![]const u8 {
         if (!exists(context, directory)) return err;
     };
     return directory;
+}
+
+/// The carried SDK as a directory: extracted once into the cache, named by its content.
+fn sdk_context(context: Context) ![]const u8 {
+    return tar_context(context, "sdk", sdk_tar);
+}
+
+/// The carried reusable services (`services/`) as a directory (`determinismo-services` build context).
+fn services_context(context: Context) ![]const u8 {
+    return tar_context(context, "services", services_tar);
 }
 
 /// The image's label naming the script that makes its JVM caches (an AOT cache, a CDS archive),
@@ -1432,7 +1443,8 @@ fn image_build(context: Context, build: schema.Build) ![]const u8 {
     // On this process's CPUs (a run's: the hunt's), not wherever the user's podman scope lands.
     if (try cpus.podman_cpuset(context.arena)) |cpuset| try command.appendSlice(context.arena, &.{ "--cpuset-cpus", cpuset });
     const sdk = try std.fmt.allocPrint(context.arena, "determinismo-sdk={s}", .{try sdk_context(context)});
-    try command.appendSlice(context.arena, &.{ "--build-context", sdk });
+    const services = try std.fmt.allocPrint(context.arena, "determinismo-services={s}", .{try services_context(context)});
+    try command.appendSlice(context.arena, &.{ "--build-context", sdk, "--build-context", services });
     for (build.args) |argument| try command.appendSlice(context.arena, &.{ "--build-arg", argument });
     try command.append(context.arena, build.context);
     const output = try tool(context, command.items);

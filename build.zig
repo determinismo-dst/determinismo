@@ -106,6 +106,12 @@ pub fn build(b: *std.Build) void {
     });
     sdk_pack_run.addPrefixedFileArg("lib/libvoidstar.o=", voidstar_object.getEmittedBin());
     const sdk_tar_module = b.createModule(.{ .root_source_file = sdk_tar });
+    // Reusable services (`services/`) carried alongside the SDK as `determinismo-services`.
+    const services_pack_run = b.addRunArtifact(sdk_pack);
+    const services_tar = services_pack_run.addOutputFileArg("services.tar");
+    services_pack_run.addDirectoryArg(b.path("services"));
+    program_inputs(b, services_pack_run, "services", "");
+    const services_tar_module = b.createModule(.{ .root_source_file = services_tar });
     // The guest's fault exclusions' regular expressions, checked by the explorer as it takes them.
     const regex_module = b.createModule(.{ .root_source_file = b.path("guest/runtime/regex.zig") });
     const exe = b.addExecutable(.{
@@ -120,6 +126,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "core", .module = core },
                 .{ .name = "os_compat", .module = os_compat },
                 .{ .name = "sdk_tar", .module = sdk_tar_module },
+                .{ .name = "services_tar", .module = services_tar_module },
                 .{ .name = "regex", .module = regex_module },
             },
         }),
@@ -153,6 +160,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "core", .module = core },
                 .{ .name = "os_compat", .module = os_compat },
                 .{ .name = "sdk_tar", .module = sdk_tar_module },
+                .{ .name = "services_tar", .module = services_tar_module },
                 .{ .name = "regex", .module = regex_module },
             },
         }),
@@ -345,6 +353,7 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "core", .module = mac_core },
                         .{ .name = "os_compat", .module = mac_os_compat },
                         .{ .name = "sdk_tar", .module = mac_sdk_tar_module },
+                        .{ .name = "services_tar", .module = services_tar_module },
                         .{ .name = "regex", .module = regex_module },
                     },
                 }),
@@ -1096,6 +1105,7 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, root, "src/main.zig")) {
             unit_tests.root_module.addImport("build_options", build_options_module);
             unit_tests.root_module.addImport("sdk_tar", sdk_tar_module);
+            unit_tests.root_module.addImport("services_tar", services_tar_module);
             unit_tests.root_module.addImport("regex", regex_module);
             unit_tests.root_module.addImport("os_compat", os_compat);
             duckdb_link(b, unit_tests.root_module, duckdb, is_macos);
@@ -1113,6 +1123,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "core", .module = core },
                     .{ .name = "protocol", .module = protocol },
                     .{ .name = "sdk_tar", .module = sdk_tar_module },
+                    .{ .name = "services_tar", .module = services_tar_module },
                     .{ .name = "regex", .module = regex_module },
                     .{ .name = "os_compat", .module = os_compat },
                 },
@@ -1185,6 +1196,10 @@ fn program_inputs(b: *std.Build, run: *std.Build.Step.Run, directory: []const u8
     defer walker.deinit();
     while (walker.next(io) catch |err| std.debug.panic("{s}: {t}", .{ directory, err })) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, extension)) continue;
+        if (std.mem.startsWith(u8, entry.path, "target/") or
+            std.mem.indexOf(u8, entry.path, "/target/") != null or
+            std.mem.endsWith(u8, entry.path, "/Cargo.lock") or
+            std.mem.eql(u8, entry.path, "Cargo.lock")) continue;
         run.addFileInput(b.path(b.pathJoin(&.{ directory, entry.path })));
     }
 }

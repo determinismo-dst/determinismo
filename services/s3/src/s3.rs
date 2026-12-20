@@ -300,6 +300,21 @@ impl StoreState {
         fs::read(self.kv_dir.join(name)).ok()
     }
 
+    fn kv_put_if_absent(&mut self, name: &str, data: &[u8]) -> std::io::Result<Result<(), Vec<u8>>> {
+        if !is_valid_segment(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid kv key",
+            ));
+        }
+        let dst = self.kv_dir.join(name);
+        if let Ok(existing) = fs::read(&dst) {
+            return Ok(Err(existing));
+        }
+        write_file_atomic(&self.kv_dir, name, data, &mut self.seq)?;
+        Ok(Ok(()))
+    }
+
     fn kv_put(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         if !is_valid_segment(name) {
             return Err(std::io::Error::new(
@@ -659,6 +674,27 @@ async fn handle(
             }
             Method::PUT => {
                 let body = req.into_body().collect().await?.to_bytes();
+                let if_absent = query.contains_key("if_absent")
+                    || headers
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim() == "*")
+                        .unwrap_or(false);
+                if if_absent {
+                    let res = state.lock().unwrap().kv_put_if_absent(&kv_name, &body);
+                    return match res {
+                        Ok(Ok(())) => Ok(json_resp(
+                            StatusCode::OK,
+                            &serde_json::json!({ "ok": true, "key": kv_name, "bytes": body.len() }),
+                        )),
+                        Ok(Err(existing)) => Ok(Response::builder()
+                            .status(StatusCode::CONFLICT)
+                            .header("Content-Type", "application/octet-stream")
+                            .body(Full::new(Bytes::from(existing)))
+                            .unwrap()),
+                        Err(e) => Ok(resp(StatusCode::BAD_REQUEST, format!("{}", e))),
+                    };
+                }
                 let res = state.lock().unwrap().kv_put(&kv_name, &body);
                 return match res {
                     Ok(()) => Ok(json_resp(
@@ -1354,16 +1390,26 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // Persist /_kv and /_faults before simulated crash
+        // Persist /_kv (including atomic if_absent=1) and /_faults before simulated crash
         let (st, _, _) = http_req(
             addr,
             Method::PUT,
-            "/_kv/cluster_cfg",
+            "/_kv/cluster_cfg?if_absent=1",
             &[],
             br#"{"mode":"hardcore"}"#,
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        let (st, _, existing) = http_req(
+            addr,
+            Method::PUT,
+            "/_kv/cluster_cfg?if_absent=1",
+            &[],
+            br#"{"mode":"loser"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(existing.as_ref(), br#"{"mode":"hardcore"}"#);
         let (st, _, _) = http_req(
             addr,
             Method::POST,
