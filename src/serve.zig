@@ -98,6 +98,10 @@ const event_files = @import("event_files.zig");
 const build_options = @import("build_options");
 const assert = std.debug.assert;
 const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
+const default_child_path = if (@import("builtin").os.tag == .macos)
+    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+else
+    "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const query = @import("query.zig");
 const quint = @import("quint.zig");
 const veil = @import("veil.zig");
@@ -2678,7 +2682,7 @@ fn replay_snapshots_done(server: *Server, id: u32) void {
 /// 42-worker hunt (a triage's three experiments came back empty).
 fn replay_run(server: *Server, argv: []const []const u8) !std.process.RunResult {
     var environment = std.process.Environ.Map.init(server.arena);
-    try environment.put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    try environment.put("PATH", default_child_path);
     try environment.put("DETERMINISMO_DATA", server.options.data_directory);
     if (std.c.getenv("HOME")) |home| try environment.put("HOME", std.mem.span(home));
     try environment.put("DETERMINISMO_CPU_PRIORITY", "1");
@@ -3639,7 +3643,7 @@ fn spawn_logged(server: *Server, argv: []const []const u8, log: []const u8) !lin
     for (argv, argv_z) |argument, *slot| slot.* = try arena.dupeSentinel(u8, argument, 0);
     const home = if (std.c.getenv("HOME")) |value| std.mem.span(value) else "/";
     const environment = [_:null]?[*:0]const u8{
-        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH=" ++ default_child_path,
         try std.fmt.allocPrintSentinel(arena, "DETERMINISMO_DATA={s}", .{server.options.data_directory}, 0),
         try std.fmt.allocPrintSentinel(arena, "HOME={s}", .{home}, 0),
         try runtime_directory_entry(arena),
@@ -4179,7 +4183,7 @@ fn session_spawn(server: *Server, session: *Session, argv_given: []const []const
     for (argv, argv_z) |argument, *slot| slot.* = try arena.dupeSentinel(u8, argument, 0);
     const home = if (std.c.getenv("HOME")) |value| std.mem.span(value) else "/";
     const environment = [_:null]?[*:0]const u8{
-        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH=" ++ default_child_path,
         try std.fmt.allocPrintSentinel(arena, "DETERMINISMO_DATA={s}", .{server.options.data_directory}, 0),
         try std.fmt.allocPrintSentinel(arena, "HOME={s}", .{home}, 0),
         "DETERMINISMO_CPU_PRIORITY=1",
