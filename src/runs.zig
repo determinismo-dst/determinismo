@@ -221,6 +221,13 @@ pub fn artifact_keep(arena: std.mem.Allocator, io: std.Io, data: []const u8, pat
     });
     const kept = try std.fs.path.join(arena, &.{ directory, name });
     try keep_once(arena, io, kept, bytes);
+    if (@import("builtin").os.tag == .macos) {
+        const macos_src = try std.fmt.allocPrint(arena, "{s}.macos", .{path});
+        if (cwd.readFileAlloc(io, macos_src, arena, .unlimited)) |macos_bytes| {
+            const macos_kept = try std.fmt.allocPrint(arena, "{s}.macos", .{kept});
+            try keep_once(arena, io, macos_kept, macos_bytes);
+        } else |_| {}
+    }
     return kept;
 }
 

@@ -1751,7 +1751,8 @@ fn database_answer(
 /// What a client may ask for; mirrors explore's flags.
 pub const RunRequest = struct {
     /// The system: a test program, a Compose file, or a directory of Kubernetes manifests
-    /// (exactly one).
+    /// (exactly one), with an optional pinned system JSON (`explore --system`).
+    system: ?[]const u8 = null,
     program: ?[]const u8 = null,
     compose: ?[]const u8 = null,
     kubernetes: ?[]const u8 = null,
@@ -5620,6 +5621,7 @@ pub fn system_arguments(
     const sources = @as(u32, @intFromBool(asked.program != null)) + @intFromBool(asked.compose != null) +
         @intFromBool(asked.kubernetes != null);
     if (sources != 1) return error.BadRequest;
+    if (asked.system) |system| try argv.appendSlice(arena, &.{ "--system", system });
     if (asked.program) |program| try argv.appendSlice(arena, &.{ "--program", program });
     if (asked.compose) |compose| try argv.appendSlice(arena, &.{ "--compose", compose });
     if (asked.kubernetes) |manifests| try argv.appendSlice(arena, &.{ "--kubernetes", manifests });
