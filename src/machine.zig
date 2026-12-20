@@ -13,7 +13,7 @@
 //! - its record (`record.jsonl`): every step and its result, in order, what a replay repeats.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const directory_max = 512;
 /// A guest action's most (vm.zig's step_size_max, a page less the request's header).

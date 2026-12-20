@@ -4,7 +4,7 @@
 //! core_id (PLAN: a run pins its core); a resume or a replay runs a newer explorer only on the
 //! same, as the modules decide how a guest's exits and clocks behave.
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 /// "kvm:<id>,kvm_intel:<id>", or "unknown" where a module or its note cannot be read (never the
 /// same as any run's: an unknown host keeps every run on its own explorer).

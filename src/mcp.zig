@@ -5,7 +5,7 @@
 //! found; the machine options given to `mcp` apply to every run.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const query = @import("query.zig");
 const prepare = @import("prepare.zig");
 const serve_api = @import("serve.zig");

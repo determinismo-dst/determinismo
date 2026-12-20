@@ -3,6 +3,7 @@
 //! determinismo-sandbox): curl, one request a call, JSON in and out. The products are clients
 //! of serve and nothing else: the machines (/machines) and runs (/runs) are its.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 /// serve's URL when no `--serve` names one: `DETERMINISMO_SERVE` (a serve on another port or
 /// host, said once for every command of a shell), else the local default.
@@ -97,7 +98,6 @@ pub const Client = struct {
 pub const reply_max_default: usize = 64 << 20;
 
 pub fn sleep_ms(ms: u64) void {
-    const linux = std.os.linux;
     const pause: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
     _ = linux.nanosleep(&pause, null);
 }

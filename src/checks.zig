@@ -8,7 +8,7 @@
 //! check: Jepsen's Elle on a transaction history.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const schema = @import("determinismo").schema;
 const Events = @import("core").events;
 const VM = @import("core").vm;
@@ -253,9 +253,14 @@ fn check_run(options: Options, name: []const u8, input: []const u8, output: []u8
     _ = linux.lseek(input_fd, 0, linux.SEEK.SET);
     var pipe: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.Pipe;
-    var arguments_buffer: [3][256:0]u8 = undefined;
+    var arguments_buffer: [3][std.fs.max_path_bytes:0]u8 = undefined;
+    const host_program: [:0]const u8 = if (@import("builtin").os.tag == .macos) blk: {
+        const mac_path = try std.fmt.bufPrintSentinel(&arguments_buffer[0], "{s}.macos", .{options.program}, 0);
+        if (linux.errno(linux.access(mac_path, linux.F_OK)) == .SUCCESS) break :blk mac_path;
+        break :blk try std.fmt.bufPrintSentinel(&arguments_buffer[0], "{s}", .{options.program}, 0);
+    } else try std.fmt.bufPrintSentinel(&arguments_buffer[0], "{s}", .{options.program}, 0);
     const argv = [_:null]?[*:0]const u8{
-        try std.fmt.bufPrintSentinel(&arguments_buffer[0], "{s}", .{options.program}, 0),
+        host_program,
         "check",
         try std.fmt.bufPrintSentinel(&arguments_buffer[1], "{s}", .{name}, 0),
         try std.fmt.bufPrintSentinel(&arguments_buffer[2], "{s}", .{options.scenario}, 0),

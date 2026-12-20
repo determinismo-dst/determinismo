@@ -19,6 +19,7 @@
 //! root. `--then` runs a command after it (the new binary, a reload); `--continue` lets the
 //! timeline run on, a new future from that moment.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 
 pub fn run(
@@ -92,7 +93,7 @@ pub fn inject_run(
     };
     var path_buffer: [64]u8 = undefined;
     const script_path = try std.fmt.bufPrint(&path_buffer, "/tmp/determinismo-inject-{d}", .{
-        std.os.linux.getpid(),
+        linux.getpid(),
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = script });
     defer std.Io.Dir.cwd().deleteFile(io, script_path) catch {};

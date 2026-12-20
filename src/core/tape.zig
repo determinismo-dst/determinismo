@@ -3,7 +3,7 @@
 //! so the branch replays without the strategy. Replays load overrides into a fixed table.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 /// The most overrides a tape holds: the recorder stops taping there (tape_full) and a replay
 /// parses no more. A replay's table is allocated at load from its tape's own count, so a

@@ -3,7 +3,7 @@
 //! froze a machine hands its memory's memfd to the explorer.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 const scm_rights = 1;
 /// struct cmsghdr (len, level, type) and one int of data, padded to the header's alignment.

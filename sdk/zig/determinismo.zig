@@ -31,7 +31,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const schema = @import("schema.zig");
 const system = @import("system.zig");
@@ -1116,10 +1116,13 @@ const SiteState = struct {
     }
 };
 
+const catalog_section = if (@import("builtin").os.tag == .linux) "det_catalog" else "__DATA,det_catalog";
+const init_array_section = if (@import("builtin").os.tag == .linux) ".init_array" else "__DATA,__const";
+
 fn catalog_site(comptime kind: [:0]const u8, comptime message: []const u8) *SiteState {
     comptime assert(message.len > 0);
     const Site = struct {
-        const entry: CatalogEntry linksection("det_catalog") = .{
+        const entry: CatalogEntry linksection(catalog_section) = .{
             .kind = kind,
             .message = message ++ "",
             .message_size = message.len,
@@ -1140,7 +1143,7 @@ pub fn catalog_entry(comptime kind: [:0]const u8, comptime message: []const u8) 
 extern const __start_det_catalog: u8;
 extern const __stop_det_catalog: u8;
 /// Keeps the section in every program that uses the SDK, assertions or not.
-const catalog_sentinel: CatalogEntry linksection("det_catalog") = .{
+const catalog_sentinel: CatalogEntry linksection(catalog_section) = .{
     .kind = "",
     .message = "",
     .message_size = 0,
@@ -1150,6 +1153,7 @@ const catalog_sentinel: CatalogEntry linksection("det_catalog") = .{
 /// still declares its assertions. Only inside determinismo, and once per program file on each
 /// machine or node: a test program runs as many processes, one per command.
 fn catalog_announce() callconv(.c) void {
+    if (@import("builtin").os.tag != .linux) return;
     std.mem.doNotOptimizeAway(&catalog_sentinel);
     // Probed, not cached when absent: det-init starts before /dev is mounted.
     if (device == .unopened) {
@@ -1176,7 +1180,7 @@ fn catalog_announce() callconv(.c) void {
 }
 
 const Hook = *const fn () callconv(.c) void;
-export const determinismo_catalog_announce: Hook linksection(".init_array") = &catalog_announce;
+export const determinismo_catalog_announce: Hook linksection(init_array_section) = &catalog_announce;
 
 /// Whether this is the first process of this program file to announce its catalog here: a
 /// marker named after the file (device and inode) is created once.

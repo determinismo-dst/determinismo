@@ -4,7 +4,7 @@
 //! live in this struct, which the caller reserves once.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const Events = @import("core").events;
 const tape = @import("core").tape;
 const wasm_plugin = @import("wasm_plugin.zig");
@@ -42,7 +42,7 @@ const ring_request_at = @sizeOf(Ring);
 const ring_request_size_max = 16 << 20;
 const ring_reply_at = ring_request_at + ring_request_size_max;
 const ring_size = std.mem.alignForward(usize, ring_reply_at + line_size_max, std.heap.page_size_min);
-/// POLLRDHUP (x86-64's): the peer closed its end; std.os.linux.POLL leaves it out.
+/// POLLRDHUP (x86-64's): the peer closed its end; linux.POLL leaves it out.
 const poll_rdhup = 0x2000;
 /// Spins before the futex: a plugin answering at once (compiled code) is waited for without a
 /// sleep, one that takes longer (a JSON decoder) costs this much CPU a call at most.

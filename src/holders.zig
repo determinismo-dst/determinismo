@@ -19,7 +19,7 @@
 //! its parent from the start, half its time on average.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const Snapshot = @import("core").snapshot;
 const VM = @import("core").vm;
 const fd_pass = @import("fd_pass.zig");

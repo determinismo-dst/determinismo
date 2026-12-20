@@ -12,7 +12,7 @@
 //! reading back is Zig's own (std.compress.zstd), for any reader.
 
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 
 pub const running_suffix = ".jsonl";

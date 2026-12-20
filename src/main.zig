@@ -6,7 +6,7 @@
 //!             each with its own decisions, and report properties across the multiverse
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const VM = @import("core").vm;
 const mptable = @import("core").mptable;
 const kvm = @import("core").kvm;
@@ -375,9 +375,12 @@ const usage =
 
 /// print-fatal-signals: the kernel logs every process killed by a core-dumping signal (segfault,
 /// abort, ...), even after a handler printed a trace: det-init's "no process crashes" reads it.
-const cmdline_default = "console=ttyS0 earlyprintk=serial,ttyS0 acpi=off pci=off nokaslr " ++
-    "reboot=t panic=-1 i8042.nokbd i8042.noaux tsc=reliable no_timer_check " ++
-    "print-fatal-signals=1";
+const cmdline_default = if (@import("builtin").os.tag == .macos)
+    "console=ttyAMA0 earlycon=pl011,0x09000000 nokaslr clocksource=det_clock random.trust_bootloader=on random.trust_cpu=off panic=-1 print-fatal-signals=1"
+else
+    "console=ttyS0 earlyprintk=serial,ttyS0 acpi=off pci=off nokaslr " ++
+        "reboot=t panic=-1 i8042.nokbd i8042.noaux tsc=reliable no_timer_check " ++
+        "print-fatal-signals=1";
 const memory_mib_min = 64;
 const memory_mib_max = VM.memory_size_max >> 20;
 const arguments_max = 64;
@@ -9352,6 +9355,9 @@ fn host_cpu_signature() [4]u32 {
 }
 
 fn cpuid_raw(leaf: u32) [4]u32 {
+    if (@import("builtin").cpu.arch != .x86_64) {
+        return .{ 0x61726d36, 0x342d6876, 0x66000000, leaf };
+    }
     var eax: u32 = undefined;
     var ebx: u32 = undefined;
     var ecx: u32 = undefined;

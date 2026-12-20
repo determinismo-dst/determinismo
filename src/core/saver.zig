@@ -9,7 +9,7 @@
 //! on. One child at a time: each updates the page hashes the next one compares with.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const VM = @import("vm.zig");
 const Snapshot = @import("snapshot.zig");
 

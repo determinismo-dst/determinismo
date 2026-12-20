@@ -4,13 +4,15 @@
 //! Branches map the memory copy-on-write and restore the rest, so starting a timeline from a
 //! snapshot costs a few milliseconds instead of a boot.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const kvm = @import("kvm.zig");
+const hvf = @import("hvf.zig");
 const VM = @import("vm.zig");
 
 pub const msr_count_max = 512;
 
-memory_fd: std.os.linux.fd_t,
+memory_fd: linux.fd_t,
 memory_size: u64,
 /// The root's memory (`root`) where this snapshot holds only the pages that differ from it: its
 /// memory_fd then has data at those pages alone (zeros written where the root's were not), a
@@ -18,7 +20,7 @@ memory_size: u64,
 /// so (memory_differences): ParadeDB's run 2096 held six nodes of 18.4 GiB each that differed
 /// from its setup in 0.36 GiB (94,514 pages), 132 GiB where 24 would do, and its generation 1
 /// made no returns for it ("the run's nodes held half the host's memory").
-base_fd: std.os.linux.fd_t = -1,
+base_fd: linux.fd_t = -1,
 /// A tree's root (its setup, or the snapshot it branches from), held for the whole run: its
 /// branches, and branches of the nodes over it, capture only what differs from it.
 root: bool = false,
@@ -53,6 +55,7 @@ ingress_next: u32,
 /// The CPU modulation at the snapshot, its owed time included: a holder's replay goes on with
 /// it (VM.Options.from_hold); nodes and branches start over.
 modulation: ?VM.Modulation,
+hvf_state: if (hvf.enabled) hvf.SnapshotState else void = if (hvf.enabled) .{} else {},
 
 const Snapshot = @This();
 
@@ -64,6 +67,7 @@ pub fn take(snapshot: *Snapshot, vm: *VM) !void {
     if (vm.target_branches != 0) try vm.target_set(0); // Branches re-arm their own timer.
     try snapshot.state_save(vm, vm.memory_fd);
     vm.frozen = true;
+    if (hvf.enabled) vm.hvfClose();
 }
 
 /// Everything but memory of a running VM paused at a hold point, which then goes on: the state a
@@ -103,7 +107,7 @@ pub fn capture_fast(snapshot: *Snapshot, vm: *VM) !void {
 
 const Clock = struct { tsc: u64, branches: u64, xinuse: u64, modulation: ?VM.Modulation };
 
-fn state_save(snapshot: *Snapshot, vm: *VM, memory_fd: std.os.linux.fd_t) !void {
+fn state_save(snapshot: *Snapshot, vm: *VM, memory_fd: linux.fd_t) !void {
     const state = try vm.det_state();
     try snapshot.state_save_at(vm, memory_fd, .{
         .tsc = state.tsc,
@@ -113,7 +117,7 @@ fn state_save(snapshot: *Snapshot, vm: *VM, memory_fd: std.os.linux.fd_t) !void 
     });
 }
 
-fn state_save_at(snapshot: *Snapshot, vm: *VM, memory_fd: std.os.linux.fd_t, clock: Clock) !void {
+fn state_save_at(snapshot: *Snapshot, vm: *VM, memory_fd: linux.fd_t, clock: Clock) !void {
     snapshot.* = .{
         .memory_fd = memory_fd,
         .memory_size = vm.memory.len,
@@ -140,6 +144,10 @@ fn state_save_at(snapshot: *Snapshot, vm: *VM, memory_fd: std.os.linux.fd_t, clo
         .ingress_next = vm.ingress_next,
         .modulation = clock.modulation,
     };
+    if (hvf.enabled) {
+        try vm.hvfSaveState(&snapshot.hvf_state);
+        return;
+    }
     try save_vcpu(snapshot, vm.vcpu_fd);
     try save_msrs(snapshot, vm);
     for (&snapshot.irqchips, 0..) |*chip, index| {
@@ -155,7 +163,7 @@ fn state_save_at(snapshot: *Snapshot, vm: *VM, memory_fd: std.os.linux.fd_t, clo
 pub fn capture_memory(
     snapshot: *Snapshot,
     memory: []align(std.heap.page_size_min) u8,
-    backing_fd: std.os.linux.fd_t,
+    backing_fd: linux.fd_t,
     over_root: bool,
 ) !void {
     assert(snapshot.memory_fd == -1);
@@ -185,7 +193,7 @@ pub fn take_copy(snapshot: *Snapshot, vm: *VM) !void {
 
 /// The memfd a branch maps copy-on-write: the root's where this snapshot holds its differences
 /// alone (overlay_apply then writes them in).
-pub fn map_fd(snapshot: *const Snapshot) std.os.linux.fd_t {
+pub fn map_fd(snapshot: *const Snapshot) linux.fd_t {
     return if (snapshot.base_fd >= 0) snapshot.base_fd else snapshot.memory_fd;
 }
 
@@ -194,7 +202,6 @@ pub fn map_fd(snapshot: *const Snapshot) std.os.linux.fd_t {
 pub fn overlay_apply(snapshot: *const Snapshot, memory: []align(std.heap.page_size_min) u8) !void {
     if (snapshot.base_fd < 0) return;
     assert(memory.len == snapshot.memory_size);
-    const linux = std.os.linux;
     var offset: u64 = 0;
     while (offset < memory.len) {
         const data = linux.lseek(snapshot.memory_fd, @intCast(offset), seek_data);
@@ -212,7 +219,6 @@ pub fn overlay_apply(snapshot: *const Snapshot, memory: []align(std.heap.page_si
 /// its own pages, the root's where it holds none. For reading it whole (a verification), never a
 /// branch's way to it (map_fd, overlay_apply).
 pub fn memory_read(snapshot: *const Snapshot, buffer: []u8, offset: u64) !void {
-    const linux = std.os.linux;
     if (snapshot.base_fd < 0) return pread_all(snapshot.memory_fd, buffer, offset);
     try pread_all(snapshot.base_fd, buffer, offset);
     const end = offset + buffer.len;
@@ -237,13 +243,26 @@ const seek_hole = 4;
 /// from the root's, in a memfd of their own (zeros written where the root's page was not): those
 /// this process holds anonymously (/proc/self/pagemap: present and not the file's, or swapped
 /// out), each compared with the root's. A page mapped from the file is the root's.
-fn memory_differences(memory: []align(std.heap.page_size_min) u8, base_fd: std.os.linux.fd_t) !std.os.linux.fd_t {
-    const linux = std.os.linux;
+fn memory_differences(memory: []align(std.heap.page_size_min) u8, base_fd: linux.fd_t) !linux.fd_t {
     const page = std.heap.page_size_min;
     assert(memory.len % page == 0);
     assert(base_fd >= 0);
     const fd = try memfd(memory.len);
     errdefer _ = linux.close(fd);
+    if (hvf.enabled) {
+        // macOS has no /proc/self/pagemap: compare each page directly against base_fd.
+        const pages = memory.len / page;
+        var root_page: [page]u8 align(page) = undefined;
+        for (0..pages) |at| {
+            const offset = at * page;
+            const mine = memory[offset..][0..page];
+            try pread_all(base_fd, &root_page, offset);
+            if (std.mem.eql(u8, mine, &root_page)) continue;
+            const written = linux.pwrite(fd, mine.ptr, page, @intCast(offset));
+            if (linux.errno(written) != .SUCCESS or written != page) return error.Write;
+        }
+        return fd;
+    }
     const opened = linux.open("/proc/self/pagemap", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return error.Pagemap;
     const pagemap: linux.fd_t = @intCast(opened);
@@ -277,7 +296,6 @@ fn memory_differences(memory: []align(std.heap.page_size_min) u8, base_fd: std.o
 }
 
 test "a branch of the root captures only the pages that differ from it, and a branch of that is the same memory" {
-    const linux = std.os.linux;
     const page = std.heap.page_size_min;
     const pages = 64;
     // The root: pages 0..31 written (each its own byte), 32..63 never.
@@ -332,8 +350,7 @@ const chunk_pages = 4096;
 
 /// A copy of `memory` (mapped from the memfd `backing_fd`, shared or copy-on-write) in a memfd
 /// of its own: the pages that may hold data (Candidates), those not all zeros.
-fn memory_copy(memory: []align(std.heap.page_size_min) u8, backing_fd: std.os.linux.fd_t) !std.os.linux.fd_t {
-    const linux = std.os.linux;
+fn memory_copy(memory: []align(std.heap.page_size_min) u8, backing_fd: linux.fd_t) !linux.fd_t {
     const page = std.heap.page_size_min;
     assert(memory.len % page == 0);
     const fd = try memfd(memory.len);
@@ -362,8 +379,7 @@ pub const Candidates = struct {
     const swapped: u64 = 1 << 62;
     const entries_per_read = 4096;
 
-    pub fn init(memory: []align(page_size) const u8, backing_fd: std.os.linux.fd_t) !Candidates {
-        const linux = std.os.linux;
+    pub fn init(memory: []align(page_size) const u8, backing_fd: linux.fd_t) !Candidates {
         const pages = memory.len / page_size;
         const bits = try std.heap.page_allocator.alloc(u64, @divCeil(pages, 64));
         @memset(bits, 0);
@@ -420,8 +436,7 @@ pub const Candidates = struct {
     }
 };
 
-fn memfd(size: u64) !std.os.linux.fd_t {
-    const linux = std.os.linux;
+fn memfd(size: u64) !linux.fd_t {
     const created = linux.memfd_create("guest-ram-branch", 0);
     if (linux.errno(created) != .SUCCESS) return error.Memfd;
     const fd: linux.fd_t = @intCast(created);
@@ -523,7 +538,6 @@ pub const PageHashes = struct {
     hashes: []u64,
 
     pub fn init(memory_size: u64) !PageHashes {
-        const linux = std.os.linux;
         const size = memory_size / page_size * @sizeOf(u64);
         const address = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{
             .TYPE = .SHARED,
@@ -535,7 +549,7 @@ pub const PageHashes = struct {
     }
 
     pub fn deinit(page_hashes: *PageHashes) void {
-        _ = std.os.linux.munmap(@ptrCast(page_hashes.hashes.ptr), page_hashes.hashes.len * @sizeOf(u64));
+        _ = linux.munmap(@ptrCast(page_hashes.hashes.ptr), page_hashes.hashes.len * @sizeOf(u64));
         page_hashes.* = undefined;
     }
 };
@@ -553,14 +567,13 @@ fn page_hash(bytes: *const [page_size]u8) u64 {
 pub fn disk_save(
     snapshot: *const Snapshot,
     memory: []align(page_size) const u8,
-    backing_fd: std.os.linux.fd_t,
+    backing_fd: linux.fd_t,
     hashes: []u64,
     directory: []const u8,
     name: []const u8,
     base: ?[]const u8,
     idle: bool,
 ) !void {
-    const linux = std.os.linux;
     assert(memory.len == snapshot.memory_size);
     assert(hashes.len == memory.len / page_size);
     assert(name.len < disk_name_max);
@@ -638,7 +651,6 @@ pub fn disk_save(
 /// snapshot's), so that a snapshot made later from it (a timeline's node loaded from it) saves
 /// against it, the pages that changed alone. Plain system calls: it runs in a forked child.
 pub fn disk_hashes_save(hashes: []const u64, directory: []const u8, name: []const u8) !void {
-    const linux = std.os.linux;
     var path_buffer: [4096]u8 = undefined;
     const pid = linux.getpid();
     const part = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}.hashes.part{d}", .{ directory, name, pid }, 0);
@@ -655,12 +667,11 @@ pub fn disk_hashes_save(hashes: []const u64, directory: []const u8, name: []cons
 pub fn disk_hashes_exist(directory: []const u8, name: []const u8) bool {
     var path_buffer: [4096]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}.hashes", .{ directory, name }, 0) catch return false;
-    return std.os.linux.errno(std.os.linux.access(path, std.posix.F_OK)) == .SUCCESS;
+    return linux.errno(linux.access(path, std.posix.F_OK)) == .SUCCESS;
 }
 
 /// Reads `<directory>/<name>.hashes` into `hashes` (its pages' count exactly).
 pub fn disk_hashes_load(hashes: []u64, directory: []const u8, name: []const u8) !void {
-    const linux = std.os.linux;
     var path_buffer: [4096]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}.hashes", .{ directory, name }, 0);
     const opened = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -675,7 +686,6 @@ pub fn disk_hashes_load(hashes: []u64, directory: []const u8, name: []const u8) 
 
 /// How many snapshots `<directory>/<name>` takes to load (it and its bases), from their headers.
 pub fn disk_chain_depth(directory: []const u8, name: []const u8) !u32 {
-    const linux = std.os.linux;
     var current_buffer: [disk_name_max]u8 = undefined;
     @memcpy(current_buffer[0..name.len], name);
     var current: []const u8 = current_buffer[0..name.len];
@@ -708,7 +718,6 @@ pub fn disk_idle(directory: []const u8, name: []const u8) !bool {
 /// A snapshot's header alone on disk, naming its base: for tests of what reads a holder's base
 /// (holders.zig's kept ones), which need no state or memory behind it.
 pub fn disk_header_write(directory: []const u8, name: []const u8, base: ?[]const u8) !void {
-    const linux = std.os.linux;
     var header: DiskHeader = .{ .memory_size = 0, .check_used = 0, .idle = 0 };
     if (base) |known| {
         assert(known.len < disk_name_max);
@@ -732,7 +741,6 @@ pub fn disk_base(directory: []const u8, name: []const u8, buffer: *[disk_name_ma
 }
 
 fn disk_header(directory: []const u8, name: []const u8) !DiskHeader {
-    const linux = std.os.linux;
     var path_buffer: [4096]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}.state", .{ directory, name }, 0);
     const opened = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -746,7 +754,7 @@ fn disk_header(directory: []const u8, name: []const u8) !DiskHeader {
 }
 
 /// The hashes of `memory`'s pages, into `hashes` (what disk_save compares with).
-pub fn pages_hash(memory: []align(page_size) const u8, backing_fd: std.os.linux.fd_t, hashes: []u64) !void {
+pub fn pages_hash(memory: []align(page_size) const u8, backing_fd: linux.fd_t, hashes: []u64) !void {
     assert(hashes.len == memory.len / page_size);
     var candidates = try Candidates.init(memory, backing_fd);
     defer candidates.deinit();
@@ -761,12 +769,12 @@ pub fn disk_exists(directory: []const u8, name: []const u8) bool {
     var path_buffer: [4096]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}.state", .{ directory, name }, 0) catch
         return false;
-    return std.os.linux.errno(std.os.linux.access(path, std.posix.F_OK)) == .SUCCESS;
+    return linux.errno(linux.access(path, std.posix.F_OK)) == .SUCCESS;
 }
 
 /// A tree's root among the snapshots on disk: its name there (the setup's, every chain's first
 /// base) and its memory (Snapshot.root's memfd).
-pub const DiskRoot = struct { name: []const u8, fd: std.os.linux.fd_t };
+pub const DiskRoot = struct { name: []const u8, fd: linux.fd_t };
 
 /// Loads `<directory>/<name>` and the chain of bases it needs: its memory into a memfd of its
 /// own, its checks' inputs into `check_buffer`. With `root`, a chain that reaches it stops there:
@@ -782,7 +790,6 @@ pub fn disk_load(
     check_buffer: []u8,
     root: ?DiskRoot,
 ) !void {
-    const linux = std.os.linux;
     const cwd = std.Io.Dir.cwd();
     var memory_fd: ?linux.fd_t = null;
     errdefer if (memory_fd) |fd| {
@@ -791,7 +798,7 @@ pub fn disk_load(
     var loaded: []u64 = &.{}; // The pages already taken from a newer one.
     var current: []const u8 = name;
     var depth: u32 = 0;
-    var over_root: std.os.linux.fd_t = -1;
+    var over_root: linux.fd_t = -1;
     while (true) : (depth += 1) {
         if (depth == disk_chain_max) return error.SnapshotChainTooLong;
         if (root) |known| if (depth > 0 and std.mem.eql(u8, current, known.name)) {
@@ -840,7 +847,7 @@ pub fn disk_load(
 /// The pages of `bitmap` not in `loaded` yet: copied from `source` (zeros skipped: a memfd reads
 /// as zeros), and then in `loaded`.
 /// `zeros`: written too (over a root, a page of zeros is not the root's page a hole would be).
-fn pages_apply(source: std.os.linux.fd_t, target: std.os.linux.fd_t, bitmap: []const u64, loaded: []u64, zeros: bool) !void {
+fn pages_apply(source: linux.fd_t, target: linux.fd_t, bitmap: []const u64, loaded: []u64, zeros: bool) !void {
     const run_pages_max = 256;
     var buffer: [run_pages_max * page_size]u8 align(page_size) = undefined;
     var page: usize = 0;
@@ -884,28 +891,27 @@ fn pages_apply(source: std.os.linux.fd_t, target: std.os.linux.fd_t, bitmap: []c
     }
 }
 
-fn file_create(path: [:0]const u8) !std.os.linux.fd_t {
-    const linux = std.os.linux;
+fn file_create(path: [:0]const u8) !linux.fd_t {
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
     const opened = linux.open(path, flags, 0o644);
     if (linux.errno(opened) != .SUCCESS) return error.SnapshotCreate;
     return @intCast(opened);
 }
 
-fn pwrite_all(fd: std.os.linux.fd_t, bytes: []const u8, offset: u64) !void {
+fn pwrite_all(fd: linux.fd_t, bytes: []const u8, offset: u64) !void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const written = std.os.linux.pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
-        if (std.os.linux.errno(written) != .SUCCESS or written == 0) return error.Write;
+        const written = linux.pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+        if (linux.errno(written) != .SUCCESS or written == 0) return error.Write;
         done += written;
     }
 }
 
-fn pread_all(fd: std.os.linux.fd_t, bytes: []u8, offset: u64) !void {
+fn pread_all(fd: linux.fd_t, bytes: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const read = std.os.linux.pread(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
-        if (std.os.linux.errno(read) != .SUCCESS) return error.Read;
+        const read = linux.pread(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+        if (linux.errno(read) != .SUCCESS) return error.Read;
         if (read == 0) return error.SnapshotTruncated;
         done += read;
     }
@@ -915,18 +921,22 @@ fn pread_all(fd: std.os.linux.fd_t, bytes: []u8, offset: u64) !void {
 pub fn restore(snapshot: *const Snapshot, vm: *VM) !void {
     assert(vm.deterministic or vm.fast); // A fast VM going on from one (init_fast_from_snapshot).
     assert(vm.memory.len == snapshot.memory_size);
-    const fd = vm.vcpu_fd;
-    _ = try kvm.ioctl(fd, kvm.SET_SREGS, @intFromPtr(&snapshot.sregs));
-    _ = try kvm.ioctl(fd, kvm.SET_REGS, @intFromPtr(&snapshot.regs));
-    _ = try kvm.ioctl(fd, kvm.SET_XCRS, @intFromPtr(&snapshot.xcrs));
-    _ = try kvm.ioctl(fd, kvm.SET_XSAVE, @intFromPtr(&snapshot.xsave));
-    try restore_msrs(snapshot, fd);
-    _ = try kvm.ioctl(fd, kvm.SET_LAPIC, @intFromPtr(&snapshot.lapic));
-    _ = try kvm.ioctl(fd, kvm.SET_VCPU_EVENTS, @intFromPtr(&snapshot.vcpu_events));
-    _ = try kvm.ioctl(fd, kvm.SET_MP_STATE, @intFromPtr(&snapshot.mp_state));
-    _ = try kvm.ioctl(fd, kvm.SET_DEBUGREGS, @intFromPtr(&snapshot.debugregs));
-    for (&snapshot.irqchips) |*chip| {
-        _ = try kvm.ioctl(vm.vm_fd, kvm.SET_IRQCHIP, @intFromPtr(chip));
+    if (hvf.enabled) {
+        try vm.hvfRestoreState(&snapshot.hvf_state);
+    } else {
+        const fd = vm.vcpu_fd;
+        _ = try kvm.ioctl(fd, kvm.SET_SREGS, @intFromPtr(&snapshot.sregs));
+        _ = try kvm.ioctl(fd, kvm.SET_REGS, @intFromPtr(&snapshot.regs));
+        _ = try kvm.ioctl(fd, kvm.SET_XCRS, @intFromPtr(&snapshot.xcrs));
+        _ = try kvm.ioctl(fd, kvm.SET_XSAVE, @intFromPtr(&snapshot.xsave));
+        try restore_msrs(snapshot, fd);
+        _ = try kvm.ioctl(fd, kvm.SET_LAPIC, @intFromPtr(&snapshot.lapic));
+        _ = try kvm.ioctl(fd, kvm.SET_VCPU_EVENTS, @intFromPtr(&snapshot.vcpu_events));
+        _ = try kvm.ioctl(fd, kvm.SET_MP_STATE, @intFromPtr(&snapshot.mp_state));
+        _ = try kvm.ioctl(fd, kvm.SET_DEBUGREGS, @intFromPtr(&snapshot.debugregs));
+        for (&snapshot.irqchips) |*chip| {
+            _ = try kvm.ioctl(vm.vm_fd, kvm.SET_IRQCHIP, @intFromPtr(chip));
+        }
     }
     // What only means something in the process that made the snapshot (`local_count`) stays
     // this machine's: its buffers and file descriptors. A snapshot from disk was made by another.
@@ -937,7 +947,7 @@ pub fn restore(snapshot: *const Snapshot, vm: *VM) !void {
     vm.pit = snapshot.pit;
     // Disk contents never change; the devices' ring positions and registers do.
     if (vm.block_count != snapshot.block_count) return error.SnapshotDisksDiffer;
-    var disk_fds: [vm.blocks.len]std.os.linux.fd_t = undefined;
+    var disk_fds: [vm.blocks.len]linux.fd_t = undefined;
     for (vm.blocks[0..vm.block_count], disk_fds[0..vm.block_count]) |block, *disk_fd| {
         disk_fd.* = block.fd;
     }
@@ -987,6 +997,7 @@ fn pointer_count(comptime T: type) comptime_int {
 /// An exit that needs completion (port I/O) is completed by the next KVM_RUN. KVM's protocol for
 /// saving state at such a point: run with immediate_exit set, which completes it and returns.
 fn complete_pending_io(vm: *VM) !void {
+    if (hvf.enabled) return;
     vm.run.immediate_exit = 1;
     defer vm.run.immediate_exit = 0;
     vm.state_cached = null;
@@ -997,7 +1008,7 @@ fn complete_pending_io(vm: *VM) !void {
     }
 }
 
-fn save_vcpu(snapshot: *Snapshot, fd: std.os.linux.fd_t) !void {
+fn save_vcpu(snapshot: *Snapshot, fd: linux.fd_t) !void {
     assert(fd >= 0);
     _ = try kvm.ioctl(fd, kvm.GET_REGS, @intFromPtr(&snapshot.regs));
     _ = try kvm.ioctl(fd, kvm.GET_SREGS, @intFromPtr(&snapshot.sregs));
@@ -1026,7 +1037,7 @@ fn save_msrs(snapshot: *Snapshot, vm: *VM) !void {
     assert(snapshot.msrs.count <= list.count);
 }
 
-fn restore_msrs(snapshot: *const Snapshot, fd: std.os.linux.fd_t) !void {
+fn restore_msrs(snapshot: *const Snapshot, fd: linux.fd_t) !void {
     assert(snapshot.msrs.count <= msr_count_max);
     for (snapshot.msrs.entries[0..snapshot.msrs.count]) |entry| {
         var one: kvm.Msrs(1) = .{ .count = 1, .entries = .{entry} };
@@ -1036,7 +1047,6 @@ fn restore_msrs(snapshot: *const Snapshot, fd: std.os.linux.fd_t) !void {
 }
 
 test "a chain on disk that reaches the root loads over it: only the pages above it, zeros written" {
-    const linux = std.os.linux;
     var path_buffer: [64]u8 = undefined;
     const directory_z = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/determinismo-disk-root-test-{d}", .{linux.getpid()}, 0);
     const directory: []const u8 = directory_z;
@@ -1108,7 +1118,6 @@ test "a chain on disk that reaches the root loads over it: only the pages above 
 }
 
 test "a snapshot's page hashes round-trip, and its chain's depth is read from the headers" {
-    const linux = std.os.linux;
     var path_buffer: [64]u8 = undefined;
     const directory_z = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/determinismo-snapshot-test-{d}", .{linux.getpid()}, 0);
     const directory: []const u8 = directory_z;

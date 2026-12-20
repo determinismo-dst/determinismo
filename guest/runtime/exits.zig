@@ -27,18 +27,18 @@ const Program = extern struct { len: u16, filter: [*]const Instruction };
 const ld_w_abs = 0x20; // BPF_LD | BPF_W | BPF_ABS
 const jeq_k = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
 const ret_k = 0x06; // BPF_RET | BPF_K
-const audit_arch_x86_64 = 0xc000003e;
-const exit_group_nr = 231;
+const audit_arch = if (@import("builtin").cpu.arch == .aarch64) 0xc00000b7 else 0xc000003e;
+const exit_group_nr = if (@import("builtin").cpu.arch == .aarch64) 94 else 231;
 /// struct seccomp_data: nr at 0, arch at 4, instruction_pointer at 8, args from 16 (the
 /// status's low 32 bits at 16 on little endian: an int).
 const data_nr = 0;
 const data_arch = 4;
 const data_arg0 = 16;
 
-/// Allows all but exit_group with a nonzero status on x86-64, which it notifies.
+/// Allows all but exit_group with a nonzero status on the guest arch, which it notifies.
 const filter = [_]Instruction{
     .{ .code = ld_w_abs, .jt = 0, .jf = 0, .k = data_arch },
-    .{ .code = jeq_k, .jt = 0, .jf = 4, .k = audit_arch_x86_64 },
+    .{ .code = jeq_k, .jt = 0, .jf = 4, .k = audit_arch },
     .{ .code = ld_w_abs, .jt = 0, .jf = 0, .k = data_nr },
     .{ .code = jeq_k, .jt = 0, .jf = 2, .k = exit_group_nr },
     .{ .code = ld_w_abs, .jt = 0, .jf = 0, .k = data_arg0 },

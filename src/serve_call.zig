@@ -5,7 +5,7 @@
 //! decisions with them and keeps them on the tape (vm.zig), so a replay never calls again.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const VM = @import("core").vm;
 
 /// What the guest gets of a reply at most (sdk.serve_reply_max): the rest is cut.

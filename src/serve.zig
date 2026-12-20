@@ -97,7 +97,7 @@ const main_zig = @import("main.zig");
 const event_files = @import("event_files.zig");
 const build_options = @import("build_options");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const query = @import("query.zig");
 const quint = @import("quint.zig");
 const veil = @import("veil.zig");

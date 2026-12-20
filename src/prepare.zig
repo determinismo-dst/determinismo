@@ -10,6 +10,7 @@
 //!
 //! Host tools: podman (for `image` sources) and mkfs.erofs (erofs-utils 1.7 or later).
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const schema = @import("determinismo").schema;
 const compose = @import("compose.zig");
@@ -912,7 +913,7 @@ fn executable_write(context: Context, path: []const u8, data: []const u8) !void 
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(context.io, .{ .sub_path = path, .data = data });
     const path_z = try context.arena.dupeSentinel(u8, path, 0);
-    if (std.os.linux.errno(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, path_z, 0o755)) != .SUCCESS) return error.Chmod;
+    if (linux.errno(linux.fchmodat(linux.AT.FDCWD, path_z, 0o755)) != .SUCCESS) return error.Chmod;
 }
 
 fn string_before(_: void, a: []const u8, b: []const u8) bool {
@@ -1201,7 +1202,7 @@ fn sdk_context(context: Context) ![]const u8 {
     if (exists(context, directory)) return directory;
     const cwd = std.Io.Dir.cwd();
     // Beside it, then renamed: a builder beside this one never sees half of it.
-    const staging = try std.fmt.allocPrint(context.arena, "{s}.staging-{d}", .{ directory, std.os.linux.getpid() });
+    const staging = try std.fmt.allocPrint(context.arena, "{s}.staging-{d}", .{ directory, linux.getpid() });
     try cwd.createDirPath(context.io, staging);
     {
         var dir = try cwd.openDir(context.io, staging, .{});
@@ -1300,8 +1301,8 @@ fn jvm_caches(context: Context, node: *const schema.Node, reference: []const u8)
 /// The coverage agent's jar (beside this executable, as the guest's initramfs takes it), or none.
 fn agent_jar(context: Context) ?[]const u8 {
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const size = std.os.linux.readlink("/proc/self/exe", &exe_buffer, exe_buffer.len);
-    if (std.os.linux.errno(size) != .SUCCESS) return null;
+    const size = linux.readlink("/proc/self/exe", &exe_buffer, exe_buffer.len);
+    if (linux.errno(size) != .SUCCESS) return null;
     const directory = std.fs.path.dirname(exe_buffer[0..size]) orelse return null;
     const jar = path_join(context, &.{ directory, "determinismo-coverage.jar" }) catch return null;
     return std.Io.Dir.cwd().readFileAlloc(context.io, jar, context.arena, .limited(64 << 20)) catch null;
@@ -1472,7 +1473,7 @@ fn system_disk(context: Context, files: SystemFiles) ![]const u8 {
             const target = try path_join(context, &.{ directory, std.fs.path.basename(path) });
             try cwd.copyFile(path, cwd, target, io, .{});
             const target_z = try context.arena.dupeSentinel(u8, target, 0);
-            if (std.os.linux.errno(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, target_z, 0o755)) != .SUCCESS) return error.ChmodFailed;
+            if (linux.errno(linux.fchmodat(linux.AT.FDCWD, target_z, 0o755)) != .SUCCESS) return error.ChmodFailed;
         }
     }
     try erofs_build(context, disk, &.{ "--all-root", "--ignore-mtime", staging });
@@ -1487,14 +1488,17 @@ fn system_disk(context: Context, files: SystemFiles) ![]const u8 {
 /// a disk could have been made of another's partial file. Each makes its own, and renames it in
 /// whole (the same content, by the same hash: whichever lands last).
 fn own_path(context: Context, path: []const u8, what: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(context.arena, "{s}.{s}-{d}", .{ path, what, std.os.linux.getpid() });
+    return std.fmt.allocPrint(context.arena, "{s}.{s}-{d}", .{ path, what, linux.getpid() });
 }
 
 fn erofs_build(context: Context, disk: []const u8, source: []const []const u8) !void {
     const temporary = try own_path(context, disk, "partial");
     errdefer std.Io.Dir.cwd().deleteFile(context.io, temporary) catch {};
     var argv: std.ArrayList([]const u8) = .empty;
-    const fixed = [_][]const u8{ "mkfs.erofs", "--quiet", "-T0", "-U" ++ filesystem_uuid };
+    const fixed = if (@import("builtin").os.tag == .macos)
+        [_][]const u8{ "mkfs.erofs", "--quiet", "-b", "4096", "-T0", "-U" ++ filesystem_uuid }
+    else
+        [_][]const u8{ "mkfs.erofs", "--quiet", "-T0", "-U" ++ filesystem_uuid };
     try argv.appendSlice(context.arena, &fixed);
     try argv.appendSlice(context.arena, source[0 .. source.len - 1]);
     try argv.append(context.arena, temporary);

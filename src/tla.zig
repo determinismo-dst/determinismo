@@ -11,6 +11,7 @@
 //! state's keys; JSON objects become records, arrays sequences. Exit status: 0 the trace is a
 //! behavior of the spec, 3 it is not (the first state the spec cannot reach is reported).
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 
 const trace_states_max = 1 << 20;
@@ -37,7 +38,7 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const 
         std.debug.print("[determinismo] no \"tla\" events in the trace\n", .{});
         return 1;
     }
-    const pid = std.os.linux.getpid();
+    const pid = linux.getpid();
     const work = try std.fmt.allocPrint(arena, "/tmp/determinismo-tla-{d}", .{pid});
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, work);

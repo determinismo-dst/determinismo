@@ -886,7 +886,16 @@ pub fn run(arena: std.mem.Allocator, options: Options) !u8 {
     inline for (.{ linux.SIG.TERM, linux.SIG.INT, linux.SIG.USR1, linux.SIG.ALRM, linux.SIG.CHLD }) |signal| linux.sigaddset(&waking, signal);
     _ = linux.sigprocmask(linux.SIG.BLOCK, &waking, null);
     const open = linux.sigemptyset();
-    _ = linux.syscall1(.alarm, @max(1, (options.timeout_ms + 999) / 1000));
+    if (@import("builtin").cpu.arch == .x86_64) {
+        _ = linux.syscall1(.alarm, @max(1, (options.timeout_ms + 999) / 1000));
+    } else {
+        const secs: isize = @intCast(@max(1, (options.timeout_ms + 999) / 1000));
+        const val: linux.itimerspec = .{
+            .it_interval = .{ .sec = 0, .nsec = 0 },
+            .it_value = .{ .sec = secs, .nsec = 0 },
+        };
+        _ = linux.setitimer(@backingInt(linux.ITIMER.REAL), &val, null);
+    }
     // The release commands' input, read without waiting.
     const input_flags = linux.fcntl(0, linux.F.GETFL, 0);
     if (linux.errno(input_flags) == .SUCCESS) _ = linux.fcntl(0, linux.F.SETFL, input_flags | 0o4000); // O_NONBLOCK

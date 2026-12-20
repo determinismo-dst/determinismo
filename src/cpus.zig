@@ -41,7 +41,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 const cpus_max = 1024;
 const wait_ns_min = 10 * std.time.ns_per_ms;
@@ -169,6 +169,11 @@ test "a verify replay that took its run's key dies with the verifier that starte
 
 /// Whether `pid` runs: there and not a zombie.
 fn alive(pid: linux.pid_t) bool {
+    if (@import("builtin").os.tag == .macos) {
+        const rc = linux.kill(pid, @enumFromInt(0));
+        const e = linux.errno(rc);
+        return e == .SUCCESS or e == .PERM;
+    }
     var path_buffer: [32]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0) catch return false;
     const opened = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -1418,7 +1423,22 @@ fn read_small(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
     return buffer[0..size];
 }
 
+const darwin_meminfo_bytes = if (@import("builtin").os.tag == .macos)
+    struct {
+        extern "c" fn darwin_meminfo_bytes(kind: c_int) u64;
+    }.darwin_meminfo_bytes
+else
+    struct {
+        fn darwin_meminfo_bytes(_: c_int) u64 {
+            unreachable;
+        }
+    }.darwin_meminfo_bytes;
+
 fn meminfo(comptime key: []const u8) u64 {
+    if (@import("builtin").os.tag == .macos) {
+        if (std.mem.eql(u8, key, "MemTotal:")) return darwin_meminfo_bytes(0);
+        return darwin_meminfo_bytes(1);
+    }
     const fd = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd) != .SUCCESS) return 0;
     defer _ = linux.close(@intCast(fd));

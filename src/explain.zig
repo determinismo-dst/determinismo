@@ -39,6 +39,7 @@
 //! Prototyped on bank's timelines (docs/PLAN.md): the balance race needs no fault; a client's
 //! parse of a reply cut by a fault needs the next fault ~6 ms after the last isolation.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const cpus = @import("cpus.zig");
 const wilson = @import("causality.zig").wilson;
@@ -404,7 +405,7 @@ pub fn run(
 ) !u8 {
     const request = try arguments_parse(arena, arguments);
     const cwd = std.Io.Dir.cwd();
-    const directory = try std.fmt.allocPrint(arena, "/tmp/determinismo-explain-{d}", .{std.os.linux.getpid()});
+    const directory = try std.fmt.allocPrint(arena, "/tmp/determinismo-explain-{d}", .{linux.getpid()});
     try cwd.createDirPath(io, directory);
     defer cwd.deleteTree(io, directory) catch {};
     const tape = try cwd.readFileAlloc(io, request.tape, arena, .limited(1 << 28));
@@ -981,12 +982,11 @@ fn explain_with_stand_in(arena: std.mem.Allocator, draw: [:0]const u8) ![]const 
     const explorer = try std.fs.path.join(arena, &.{ root, "explore.sh" });
     try cwd.writeFile(io, .{ .sub_path = explorer, .data = explain_stand_in });
     const explorer_z = try arena.dupeSentinel(u8, explorer, 0);
-    if (std.os.linux.errno(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, explorer_z, 0o755)) != .SUCCESS) return error.ChmodFailed;
+    if (linux.errno(linux.fchmodat(linux.AT.FDCWD, explorer_z, 0o755)) != .SUCCESS) return error.ChmodFailed;
     const tape = try std.fs.path.join(arena, &.{ root, "branch-3.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = tape, .data = "{\"tape\":2,\"inputs\":\"00000000000000aa\",\"branch\":3,\"branch_seed\":\"0000000000000006\"}\n" });
     const report_path = try std.fs.path.join(arena, &.{ root, "report.json" });
     const report_z = try arena.dupeSentinel(u8, report_path, 0);
-    const linux = std.os.linux;
     const saved: i32 = @intCast(linux.dup(1));
     const opened = linux.open(report_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     _ = linux.dup2(@intCast(opened), 1);

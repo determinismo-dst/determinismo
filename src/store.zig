@@ -25,6 +25,7 @@
 //!              them, never the events again (summaries_tables_sql). The events are for what is
 //!              asked of them: searches, logs, a timeline opened.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const event_files = @import("event_files.zig");
 const assert = std.debug.assert;
 pub const duckdb = @import("duckdb.zig");
@@ -603,8 +604,8 @@ fn summaries_fill_of(connection: *duckdb.Connection, arena: std.mem.Allocator, s
 }
 
 fn monotonic_s() i64 {
-    var now: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &now);
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &now);
     return now.sec;
 }
 
@@ -1089,7 +1090,7 @@ pub fn replays_ingest(
     // Made anew, its columns this build's (a run's database made before `rejudged`).
     try connection.exec("CREATE OR REPLACE TABLE replays (" ++ replays_columns ++ ")");
     if (values.written().len > 0) {
-        try connection.exec(try std.fmt.allocPrintSentinel(arena, "INSERT INTO replays VALUES {s}", .{
+        try connection.exec(try std.fmt.allocPrintSentinel(arena, "INSERT OR REPLACE INTO replays VALUES {s}", .{
             values.written(),
         }, 0));
     }

@@ -11,10 +11,11 @@
 const std = @import("std");
 const GuestMemory = @import("guest_memory.zig").GuestMemory;
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
-/// In the hole between guest RAM below 3 GiB and RAM from 4 GiB (guest_memory.zig).
-pub const address_base: u64 = 0xd000_0000;
+/// In the hole between guest RAM below 3 GiB and RAM from 4 GiB (guest_memory.zig),
+/// or at 0x0d00_0000 on Apple Silicon HVF (where RAM starts at 0x4000_0000).
+pub const address_base: u64 = if (@import("builtin").os.tag == .macos) 0x0d00_0000 else 0xd000_0000;
 pub const address_size: u64 = 0x1000;
 pub const irq: u32 = 6;
 /// Tells the guest's virtio_mmio driver where the device is.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! What determinismo prints: one run's report, and the multiverse summary of an exploration.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const VM = @import("core").vm;
 const Snapshot = @import("core").snapshot;
@@ -14,7 +15,7 @@ const print = std.debug.print;
 /// Where `explore --record` writes results as JSON lines: a `run` line, one `branch` line per
 /// branch as it ends, and a `summary` line. Opened with O_APPEND before workers fork, so each
 /// line (one write) stays whole.
-pub var record_fd: ?std.os.linux.fd_t = null;
+pub var record_fd: ?linux.fd_t = null;
 
 /// The declarations the run's workers recorded already, by identity hash: an open-addressed table
 /// in memory shared with the workers it is mapped before they fork. A tree timeline's worker
@@ -29,8 +30,8 @@ const declared_seen_size = 1 << 14;
 pub fn declared_seen_open() void {
     if (declared_seen != null) return;
     const bytes = declared_seen_size * @sizeOf(u64);
-    const address = std.os.linux.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-    if (std.os.linux.errno(address) != .SUCCESS) return;
+    const address = linux.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    if (linux.errno(address) != .SUCCESS) return;
     const words: [*]std.atomic.Value(u64) = @ptrFromInt(address);
     declared_seen = words[0..declared_seen_size];
 }
@@ -51,9 +52,9 @@ fn declared_claim(identity: u64) bool {
 
 test "two tree workers' timelines record one declaration once (CE65)" {
     declared_seen_open();
-    var pipe: [2]std.os.linux.fd_t = undefined;
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.pipe2(&pipe, .{ .NONBLOCK = true })));
-    defer _ = std.os.linux.close(pipe[0]);
+    var pipe: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .NONBLOCK = true })));
+    defer _ = linux.close(pipe[0]);
     const saved = record_fd;
     record_fd = pipe[1];
     defer record_fd = saved;
@@ -68,9 +69,9 @@ test "two tree workers' timelines record one declaration once (CE65)" {
     second.* = .{};
     first.declared_record(&.{property});
     second.declared_record(&.{property});
-    _ = std.os.linux.close(pipe[1]);
+    _ = linux.close(pipe[1]);
     var buffer: [4096]u8 = undefined;
-    const size = std.os.linux.read(pipe[0], &buffer, buffer.len);
+    const size = linux.read(pipe[0], &buffer, buffer.len);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, buffer[0..size], "\"declared\""));
 }
 
@@ -80,17 +81,17 @@ test "a declaration is claimed once across the run's processes" {
     try std.testing.expect(declared_claim(42));
     try std.testing.expect(!declared_claim(42));
     // A worker forked after the table's mapping: its claim of 42 is the same table's.
-    const pid = std.os.linux.fork();
-    if (pid == 0) std.os.linux.exit_group(if (declared_claim(42)) 1 else if (declared_claim(43)) 0 else 2);
+    const pid = linux.fork();
+    if (pid == 0) linux.exit_group(if (declared_claim(42)) 1 else if (declared_claim(43)) 0 else 2);
     var status: i32 = 0;
-    _ = std.os.linux.waitpid(@intCast(pid), &status, 0);
-    try std.testing.expectEqual(@as(u32, 0), std.os.linux.W.EXITSTATUS(@bitCast(status)));
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try std.testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(@bitCast(status)));
     try std.testing.expect(!declared_claim(43)); // The worker's claim, seen here.
 }
 /// The events directory's timelines.jsonl (`explore --events-dir`): a line per timeline as it
 /// ends, after its events, as its `branch` line has it; the events database ingests what it
 /// lists (store.zig). Opened as record_fd is.
-pub var timelines_fd: ?std.os.linux.fd_t = null;
+pub var timelines_fd: ?linux.fd_t = null;
 const record_line_size_max = 128 * 1024;
 
 /// A timeline extending another in a run already recorded (explore --extend) adds its own
@@ -120,7 +121,7 @@ pub fn record(value: anytype) void {
     line_write(record_fd orelse return, value);
 }
 
-fn line_write(fd: std.os.linux.fd_t, value: anytype) void {
+fn line_write(fd: linux.fd_t, value: anytype) void {
     var buffer: [record_line_size_max]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     std.json.Stringify.value(value, .{}, &writer) catch return line_write_large(fd, value);
@@ -131,7 +132,7 @@ fn line_write(fd: std.os.linux.fd_t, value: anytype) void {
 /// A line past record_line_size_max (a timeline's every property: a CI shard's thousands of
 /// tests), written whole from the heap. Dropped, a resume lost what it said (CE46, the blind
 /// Lean replica of the platform: the properties past the line's room were left out).
-fn line_write_large(fd: std.os.linux.fd_t, value: anytype) void {
+fn line_write_large(fd: linux.fd_t, value: anytype) void {
     var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
     defer out.deinit();
     std.json.Stringify.value(value, .{}, &out.writer) catch return;
@@ -141,10 +142,10 @@ fn line_write_large(fd: std.os.linux.fd_t, value: anytype) void {
 
 /// One write of the whole line (the record's fd is O_APPEND: lines of several workers never
 /// interleave), retried only when interrupted.
-fn line_bytes_write(fd: std.os.linux.fd_t, bytes: []const u8) void {
+fn line_bytes_write(fd: linux.fd_t, bytes: []const u8) void {
     while (true) {
-        const result = std.os.linux.write(fd, bytes.ptr, bytes.len);
-        if (std.os.linux.errno(result) == .INTR) continue;
+        const result = linux.write(fd, bytes.ptr, bytes.len);
+        if (linux.errno(result) == .INTR) continue;
         return;
     }
 }
@@ -156,14 +157,14 @@ test "a record line past the line's room is written whole" {
     const path_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/record.jsonl", .{&tmp.sub_path}, 0);
     defer std.testing.allocator.free(path_z);
     const path: []const u8 = path_z;
-    const opened = std.os.linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
-    try std.testing.expect(std.os.linux.errno(opened) == .SUCCESS);
-    const fd: std.os.linux.fd_t = @intCast(opened);
+    const opened = linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
+    try std.testing.expect(linux.errno(opened) == .SUCCESS);
+    const fd: linux.fd_t = @intCast(opened);
     const long = try std.testing.allocator.alloc(u8, 3 * record_line_size_max);
     defer std.testing.allocator.free(long);
     @memset(long, 'm');
     line_write(fd, .{ .branch = .{ .message = long } });
-    _ = std.os.linux.close(fd);
+    _ = linux.close(fd);
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(1 << 24));
     defer std.testing.allocator.free(text);
     try std.testing.expect(text.len > long.len and text[text.len - 1] == '\n');
@@ -691,7 +692,7 @@ pub const Multiverse = struct {
             line_buffer[line.end] = '\n';
             line.end += 1;
         };
-        _ = std.os.linux.write(2, line.buffered().ptr, line.buffered().len);
+        _ = linux.write(2, line.buffered().ptr, line.buffered().len);
         assert(multiverse.failing_branches <= multiverse.branches);
     }
 

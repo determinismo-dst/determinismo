@@ -14,7 +14,7 @@
 //! running ones keep theirs. Each timeline's tape says the plugins it ran with (`commands`).
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const Strategy = @import("strategy.zig");
 const runs = @import("runs.zig");
 const Events = @import("core").events;

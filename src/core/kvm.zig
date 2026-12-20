@@ -3,7 +3,7 @@
 //! determinismo extensions from kernel/patches/0001-kvm-determinismo.patch.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const api_version = 12;
 pub const pit_speaker_dummy: u32 = 1;

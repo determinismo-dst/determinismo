@@ -24,7 +24,7 @@ const event_files = @import("event_files.zig");
 const runs = @import("runs.zig");
 const activity = @import("activity.zig");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const cpus = @import("cpus.zig");
 
 /// At most this many replays in a run (each as long as its timeline): a bound, not a sample
@@ -94,7 +94,7 @@ pub const Verifier = struct {
                 .flags = 0,
             };
             _ = linux.sigaction(linux.SIG.USR1, &action, null);
-            verify_loop(io, replayer, record, percent, jobs, results_path);
+            verify_loop(io, explorer, replayer, record, percent, jobs, results_path);
             linux.exit_group(0);
         }
         return .{ .pid = @intCast(pid), .results_path = results_path };
@@ -228,7 +228,14 @@ fn replay_argv(arena: std.mem.Allocator, argv: []const [:0]const u8, run_key: ?l
     const from_snapshot = [_][]const u8{ "--from-snapshot", "--branching", "--at-vtime-ms", "--exec", "--continue", "--seed" };
     const kept_from_snapshot = flag_value(argv, "--from-snapshot") != null;
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(arena, &.{ "/proc/self/exe", "explore" });
+    const self_exe: []const u8 = if (@import("builtin").os.tag == .linux) "/proc/self/exe" else blk: {
+        var self_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const compat = @import("os_compat");
+        const n = compat.readlink("/proc/self/exe", &self_buf, self_buf.len);
+        const len: usize = if (compat.errno(n) == .SUCCESS) n else 0;
+        break :blk if (len > 0) try arena.dupe(u8, self_buf[0..len]) else argv[0];
+    };
+    try out.appendSlice(arena, &.{ self_exe, "explore" });
     assert(argv.len >= 2);
     var index: usize = 2;
     while (index < argv.len) : (index += 1) {
@@ -268,6 +275,11 @@ fn program_kept(
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, tapes);
     try cwd.copyFile(base[flag + 1], cwd, kept, io, .{});
+    if (@import("builtin").os.tag == .macos) {
+        const src_mac = try std.fmt.allocPrint(arena, "{s}.macos", .{base[flag + 1]});
+        const dst_mac = try std.fmt.allocPrint(arena, "{s}.macos", .{kept});
+        cwd.copyFile(src_mac, cwd, dst_mac, io, .{}) catch {};
+    }
     const out = try arena.dupe([]const u8, base);
     out[flag + 1] = kept;
     return out;
@@ -312,6 +324,7 @@ const Replayer = struct {
 
 fn verify_loop(
     io: std.Io,
+    explorer: linux.pid_t,
     replayer: Replayer,
     record: []const u8,
     percent: u32,
@@ -324,7 +337,9 @@ fn verify_loop(
     var verified: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var replays: u32 = 0;
     while (replays < replays_max) {
+        if (linux.getppid() != explorer) return;
         if (!finishing.load(.acquire)) sleep_ns(scan_interval_ns); // A signal ends the sleep.
+        if (linux.getppid() != explorer) return;
         if (finishing.load(.acquire)) {
             // The run's budget is over and the queue's next hunt starts beside it: the replays
             // left take what it leaves (nice 19, inherited by every replay and its VM), not its

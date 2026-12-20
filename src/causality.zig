@@ -42,6 +42,7 @@
 //! line, another property, ...): the timeline's replay stops at its first match (the failure's
 //! moment), and so does each future, which then counts.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const cpus = @import("cpus.zig");
 const assert = std.debug.assert;
 
@@ -332,7 +333,7 @@ pub fn run(
     const directory = if (request.snapshots) |kept|
         try Snapshot.layout_directory(arena, kept)
     else
-        try std.fmt.allocPrint(arena, "/tmp/determinismo-causality-{d}", .{std.os.linux.getpid()});
+        try std.fmt.allocPrint(arena, "/tmp/determinismo-causality-{d}", .{linux.getpid()});
     try cwd.createDirPath(io, directory);
     defer if (temporary) cwd.deleteTree(io, directory) catch {};
     var analysis: Analysis = .{
@@ -1043,7 +1044,7 @@ fn failure_find(
         "--branch", try std.fmt.allocPrint(arena, "{d}", .{request.branch}), "--until", until,
     });
     // Its events too: what ran in each jump (decided_print).
-    const events_path = try std.fmt.allocPrint(arena, "/tmp/determinismo-causality-{d}.events.jsonl", .{std.os.linux.getpid()});
+    const events_path = try std.fmt.allocPrint(arena, "/tmp/determinismo-causality-{d}.events.jsonl", .{linux.getpid()});
     try argv.appendSlice(arena, &.{ "--events", events_path });
     defer std.Io.Dir.cwd().deleteFile(io, events_path) catch {};
     const result = try std.process.run(arena, io, .{ .argv = argv.items });

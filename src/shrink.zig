@@ -23,6 +23,7 @@
 //! From a branch (or a tape), its script is made first: the branch replayed with its events,
 //! then `determinismo script`.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const Strategies = @import("strategies.zig");
 
@@ -133,7 +134,7 @@ pub fn run(
         .script = script,
         .faults = faults,
         .candidate_path = try std.fmt.allocPrint(arena, "/tmp/determinismo-shrink-{d}.json", .{
-            std.os.linux.getpid(),
+            linux.getpid(),
         }),
     };
     defer std.Io.Dir.cwd().deleteFile(io, shrinker.candidate_path) catch {};
@@ -210,7 +211,7 @@ pub fn run(
 
 /// The failing branch's script (`determinismo script` of its events, replayed), in /tmp.
 fn script_make(arena: std.mem.Allocator, io: std.Io, self: []const u8, request: *const Request) ![]const u8 {
-    const pid = std.os.linux.getpid();
+    const pid = linux.getpid();
     const events = try std.fmt.allocPrint(arena, "/tmp/determinismo-shrink-{d}.events.jsonl", .{pid});
     defer std.Io.Dir.cwd().deleteFile(io, events) catch {};
     var argv: std.ArrayList([]const u8) = .empty;

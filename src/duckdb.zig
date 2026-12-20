@@ -8,6 +8,7 @@
 //! DuckDB and its core functions and JSON extensions are linked in statically (build.zig, from
 //! infra/host/tools.sh).
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 
 /// What a failed call said, kept by its connection (or handed to Database.open): error.DuckDB
@@ -203,7 +204,7 @@ pub const Connection = struct {
     pub fn exec(connection: *Connection, sql: [:0]const u8) !void {
         var info: ?*c.ErrorInfo = null;
         var statements: ?*c.StatementIterator = null;
-        const parsed = c.duckdb_v2_parse_sql(connection.handle, sql, &statements, &info);
+        const parsed = c.parse_sql(connection.handle, sql, &statements, &info);
         try connection.failure.check(parsed, info);
         defer _ = c.duckdb_v2_statement_iterator_destroy(&statements);
         while (true) {
@@ -224,7 +225,7 @@ pub const Connection = struct {
     pub fn query(connection: *Connection, sql: [:0]const u8, parameters: anytype) !Result {
         var info: ?*c.ErrorInfo = null;
         var statements: ?*c.StatementIterator = null;
-        const parsed = c.duckdb_v2_parse_sql(connection.handle, sql, &statements, &info);
+        const parsed = c.parse_sql(connection.handle, sql, &statements, &info);
         try connection.failure.check(parsed, info);
         defer _ = c.duckdb_v2_statement_iterator_destroy(&statements);
         var statement: ?*c.Statement = null;
@@ -387,7 +388,7 @@ pub const Connection = struct {
     ) !bool {
         var info: ?*c.ErrorInfo = null;
         var statements: ?*c.StatementIterator = null;
-        const parsed = c.duckdb_v2_parse_sql(connection.handle, sql, &statements, &info);
+        const parsed = c.parse_sql(connection.handle, sql, &statements, &info);
         try connection.failure.check(parsed, info);
         defer _ = c.duckdb_v2_statement_iterator_destroy(&statements);
         var statement: ?*c.Statement = null;
@@ -773,12 +774,34 @@ const c = struct {
         out: *?*Factory,
         err: *Error,
     ) Code;
-    extern fn duckdb_v2_parse_sql(
+    const parse_sql_extern = if (@import("builtin").os.tag == .macos) struct {
+        extern fn duckdb_v2_parse_sql(
+            connection: *ConnectionHandle,
+            sql: [*:0]const u8,
+            apply_invalidation_policy: bool,
+            out: *?*StatementIterator,
+            err: *Error,
+        ) Code;
+    } else struct {
+        extern fn duckdb_v2_parse_sql(
+            connection: *ConnectionHandle,
+            sql: [*:0]const u8,
+            out: *?*StatementIterator,
+            err: *Error,
+        ) Code;
+    };
+    fn parse_sql(
         connection: *ConnectionHandle,
         sql: [*:0]const u8,
         out: *?*StatementIterator,
         err: *Error,
-    ) Code;
+    ) Code {
+        if (@import("builtin").os.tag == .macos) {
+            return parse_sql_extern.duckdb_v2_parse_sql(connection, sql, false, out, err);
+        } else {
+            return parse_sql_extern.duckdb_v2_parse_sql(connection, sql, out, err);
+        }
+    }
     extern fn duckdb_v2_statement_iterator_next(
         iterator: *StatementIterator,
         out: *?*Statement,
@@ -976,7 +999,7 @@ test "someone's SQL: anything but one SELECT refused before it runs" {
 test "files_only_in: a SELECT reads files in the directory alone, and the setting stays" {
     const io = testing.io;
     var buffer: [128]u8 = undefined;
-    const base = try std.fmt.bufPrint(&buffer, "/tmp/det-duckdb-files-{d}", .{std.os.linux.getpid()});
+    const base = try std.fmt.bufPrint(&buffer, "/tmp/det-duckdb-files-{d}", .{linux.getpid()});
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, base) catch {};
     defer cwd.deleteTree(io, base) catch {};

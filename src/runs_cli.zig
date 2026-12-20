@@ -53,7 +53,7 @@
 //! `--url http://host:port` (or DETERMINISMO_URL): serve's address, http://127.0.0.1:7878 by
 //! default. Exit status: 0, 1 when nothing matched (search, sql), 2 for a usage or API error.
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 const url_default = "http://127.0.0.1:7878";
 const response_size_max = 256 << 20;

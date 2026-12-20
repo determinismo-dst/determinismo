@@ -5,7 +5,7 @@
 //! No root needed; the VMX controls themselves are read from MSRs, as root, by
 //! infra/host/m0-check.sh (setup.sh runs it). Exit 1 when something blocks a run.
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const holders = @import("holders.zig");
 
 var blocking: u32 = 0;

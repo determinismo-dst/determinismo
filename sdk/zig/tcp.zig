@@ -16,7 +16,7 @@
 //!   const response = try sdk.tcp.http(address, 8000, "GET", "/state", "", &buffer); // HTTP.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const buffer_size = 64 * 1024;
 /// A line longer than the buffer goes on in one of these, made for it (and kept until the

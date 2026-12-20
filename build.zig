@@ -8,11 +8,17 @@ pub fn build(b: *std.Build) void {
     });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
+    const os_compat = b.addModule("os_compat", .{
+        .root_source_file = b.path("src/os_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     // TCP with timeouts (sdk.tcp), its own module so that protocol clients use it too.
     const tcp = b.addModule("tcp", .{
         .root_source_file = b.path("sdk/zig/tcp.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "os_compat", .module = os_compat }},
     });
     // The guest-host protocol's shared part (sdk/zig/protocol.zig): the SDK's and the core's,
     // its own module so that the core imports it alone (a run's pin moves with it, not with the
@@ -27,7 +33,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("sdk/zig/determinismo.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "tcp", .module = tcp }, .{ .name = "protocol", .module = protocol } },
+        .imports = &.{
+            .{ .name = "tcp", .module = tcp },
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "os_compat", .module = os_compat },
+        },
     });
     // The core (src/core/core.zig): what decides a timeline's execution given its inputs (the VMM,
     // the snapshot, the tape, the events recorded, the condition language). Its own module, so
@@ -37,7 +47,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/core.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "protocol", .module = protocol }},
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "os_compat", .module = os_compat },
+        },
     });
     // The events database (src/duckdb.zig): DuckDB 2.0's static libraries for musl and the
     // libstdc++ they were built against, as infra/host/tools.sh installs them.
@@ -99,14 +112,27 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "determinismo", .module = sdk },
                 .{ .name = "build_options", .module = build_options_module },
                 .{ .name = "core", .module = core },
+                .{ .name = "os_compat", .module = os_compat },
                 .{ .name = "sdk_tar", .module = sdk_tar_module },
                 .{ .name = "regex", .module = regex_module },
             },
         }),
     });
-    duckdb_link(b, exe.root_module, duckdb);
+    const is_macos = target.result.os.tag == .macos;
+    duckdb_link(b, exe.root_module, duckdb, is_macos);
     zstd_link(b, exe.root_module);
-    wamr_link(b, exe.root_module);
+    wamr_link(b, exe.root_module, is_macos);
+    if (is_macos) {
+        const sdk_path = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \t\r\n");
+        exe.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "System/Library/Frameworks" }) });
+        exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/include" }) });
+        exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/lib" }) });
+        exe.root_module.linkFramework("Hypervisor", .{});
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("src/core/hvf_c.c"),
+            .flags = &.{ "-O2", "-Wall" },
+        });
+    }
     // Compiled, not linked: no DuckDB needed (its functions are declared in src/duckdb.zig), so
     // any machine checks the code in seconds (`zig build check`), a Mac included.
     const check_exe = b.addExecutable(.{
@@ -119,6 +145,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "determinismo", .module = sdk },
                 .{ .name = "build_options", .module = build_options_module },
                 .{ .name = "core", .module = core },
+                .{ .name = "os_compat", .module = os_compat },
                 .{ .name = "sdk_tar", .module = sdk_tar_module },
                 .{ .name = "regex", .module = regex_module },
             },
@@ -139,6 +166,19 @@ pub fn build(b: *std.Build) void {
     };
 
     phases.install(b, phases.determinismo, exe);
+
+    // Native host QEMU TCG `-icount` deterministic runner (macOS / Apple Silicon / non-KVM hosts).
+    const macos_exe = b.addExecutable(.{
+        .name = "determinismo-macos",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/macos_tcg.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const macos_step = b.step("macos", "Build the native host QEMU TCG -icount deterministic runner (determinismo-macos)");
+    macos_step.dependOn(&b.addInstallArtifact(macos_exe, .{}).step);
 
     // A small Redis client, shared by the examples and the plain workload.
     const resp = b.addModule("resp", .{
@@ -538,6 +578,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
+                .imports = &.{.{ .name = "os_compat", .module = os_compat }},
             }),
         });
         phases.install(b, phases.determinismo, product_exe);
@@ -725,9 +766,10 @@ pub fn build(b: *std.Build) void {
             unit_tests.root_module.addImport("build_options", build_options_module);
             unit_tests.root_module.addImport("sdk_tar", sdk_tar_module);
             unit_tests.root_module.addImport("regex", regex_module);
-            duckdb_link(b, unit_tests.root_module, duckdb);
+            unit_tests.root_module.addImport("os_compat", os_compat);
+            duckdb_link(b, unit_tests.root_module, duckdb, is_macos);
             zstd_link(b, unit_tests.root_module);
-            wamr_link(b, unit_tests.root_module);
+            wamr_link(b, unit_tests.root_module, is_macos);
             // Its tests compiled by `check` too, not linked (no DuckDB): a Mac checks them.
             const check_tests = b.addTest(.{ .root_module = b.createModule(.{
                 .root_source_file = b.path(root),
@@ -741,6 +783,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "protocol", .module = protocol },
                     .{ .name = "sdk_tar", .module = sdk_tar_module },
                     .{ .name = "regex", .module = regex_module },
+                    .{ .name = "os_compat", .module = os_compat },
                 },
             }) });
             check_tests.root_module.link_libc = true;
@@ -860,7 +903,15 @@ fn commit_of(b: *std.Build) []const u8 {
     return if (std.mem.trim(u8, status, " \n").len > 0) b.fmt("{s}-dirty", .{commit}) else commit;
 }
 
-fn duckdb_link(b: *std.Build, module: *std.Build.Module, directory: []const u8) void {
+fn duckdb_link(b: *std.Build, module: *std.Build.Module, directory: []const u8, is_macos: bool) void {
+    if (is_macos) {
+        const brew_duckdb = "/opt/homebrew/opt/duckdb/lib";
+        module.addLibraryPath(.{ .cwd_relative = brew_duckdb });
+        module.addRPath(.{ .cwd_relative = brew_duckdb });
+        module.linkSystemLibrary("duckdb", .{ .use_pkg_config = .no });
+        module.link_libc = true;
+        return;
+    }
     const archives = [_][]const u8{
         "libduckdb_static.a", "libcore_functions_extension.a", "libjson_extension.a", "libstdc++.a",
     };
@@ -904,17 +955,33 @@ fn zstd_link(b: *std.Build, module: *std.Build.Module) void {
 /// Software bounds checks (no signal handlers but the deadline's), shared memory and the thread
 /// manager's terminate flag (a call past its deadline is stopped: src/wasm_interrupt.c). src/wasm_plugin.zig declares its
 /// functions: `check` compiles without it.
-fn wamr_link(b: *std.Build, module: *std.Build.Module) void {
+fn wamr_link(b: *std.Build, module: *std.Build.Module, is_macos: bool) void {
     const wamr = b.dependency("wamr", .{});
+    const platform_inc = if (is_macos) "core/shared/platform/darwin" else "core/shared/platform/linux";
     const includes = [_][]const u8{
         "core",                                                               "core/iwasm/include",                                             "core/iwasm/common",
         "core/iwasm/aot",                                                     "core/iwasm/interpreter",                                         "core/iwasm/libraries/thread-mgr",
-        "core/shared/platform/linux",                                         "core/shared/platform/include",                                   "core/shared/utils",
+        platform_inc,                                                         "core/shared/platform/include",                                   "core/shared/utils",
         "core/shared/mem-alloc",                                              "core/shared/platform/common/libc-util",                          "core/iwasm/libraries/libc-wasi",
         "core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/include", "core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src",
     };
     for (includes) |directory| module.addIncludePath(wamr.path(directory));
-    const flags = [_][]const u8{
+    const macos_flags = [_][]const u8{
+        "-DBH_PLATFORM_DARWIN",                "-DBUILD_TARGET_AARCH64",
+        "-DBUILD_TARGET=\"AARCH64\"",
+        "-DBH_MALLOC=wasm_runtime_malloc",     "-DBH_FREE=wasm_runtime_free",
+        "-DWASM_ENABLE_INTERP=0",              "-DWASM_ENABLE_AOT=1",
+        "-DWASM_ENABLE_JIT=0",                 "-DWASM_ENABLE_THREAD_MGR=1",
+        "-DWASM_ENABLE_SHARED_MEMORY=1",       "-DWASM_ENABLE_LIBC_BUILTIN=0",
+        "-DWASM_ENABLE_LIBC_WASI=1",           "-DWASM_ENABLE_MODULE_INST_CONTEXT=1",
+        "-DWASM_ENABLE_BULK_MEMORY=1",         "-DWASM_ENABLE_REF_TYPES=1",
+        "-DWASM_DISABLE_HW_BOUND_CHECK=1",     "-DWASM_DISABLE_STACK_HW_BOUND_CHECK=1",
+        "-DWASM_DISABLE_WAKEUP_BLOCKING_OP=1", "-DWASM_ENABLE_LOG=0",
+        "-DNDEBUG",
+        "-fno-sanitize=alignment",
+        "-fno-sanitize=function",
+    };
+    const linux_flags = [_][]const u8{
         "-DBH_PLATFORM_LINUX",                 "-DBUILD_TARGET_X86_64",
         "-DBH_MALLOC=wasm_runtime_malloc",     "-DBH_FREE=wasm_runtime_free",
         "-DWASM_ENABLE_INTERP=0",              "-DWASM_ENABLE_AOT=1",
@@ -926,13 +993,13 @@ fn wamr_link(b: *std.Build, module: *std.Build.Module) void {
         "-DWASM_DISABLE_WAKEUP_BLOCKING_OP=1", "-DWASM_ENABLE_LOG=0",
         "-DWASM_HAVE_MREMAP=1",                "-D_GNU_SOURCE",
         "-DNDEBUG",
-        // Its loaders read and write words at any address (x86-64 allows it), and it calls a
-        // module's compiled code through C function pointers (aot_runtime.c: no type prefix
-        // before machine code it loaded): both by design, so the sanitizer's alignment and
-        // function checks are off for it alone, every other one kept.
-                                   "-fno-sanitize=alignment",
+        "-fno-sanitize=alignment",
         "-fno-sanitize=function",
     };
+    const flags: []const []const u8 = if (is_macos) &macos_flags else &linux_flags;
+    const invoke_s = if (is_macos) "iwasm/common/arch/invokeNative_aarch64.s" else "iwasm/common/arch/invokeNative_em64.s";
+    const reloc_c = if (is_macos) "iwasm/aot/arch/aot_reloc_aarch64.c" else "iwasm/aot/arch/aot_reloc_x86_64.c";
+    const plat_c = if (is_macos) "shared/platform/darwin/platform_init.c" else "shared/platform/linux/platform_init.c";
     module.addCSourceFiles(.{
         .root = wamr.path("core"),
         .files = &.{
@@ -940,10 +1007,10 @@ fn wamr_link(b: *std.Build, module: *std.Build.Module) void {
             "iwasm/common/wasm_blocking_op.c",                                         "iwasm/common/wasm_exec_env.c",
             "iwasm/common/wasm_loader_common.c",                                       "iwasm/common/wasm_memory.c",
             "iwasm/common/wasm_native.c",                                              "iwasm/common/wasm_runtime_common.c",
-            "iwasm/common/wasm_shared_memory.c",                                       "iwasm/common/arch/invokeNative_em64.s",
+            "iwasm/common/wasm_shared_memory.c",                                       invoke_s,
             "iwasm/aot/aot_loader.c",                                                  "iwasm/aot/aot_runtime.c",
-            "iwasm/aot/aot_intrinsic.c",                                               "iwasm/aot/arch/aot_reloc_x86_64.c",
-            "iwasm/libraries/thread-mgr/thread_manager.c",                             "shared/platform/linux/platform_init.c",
+            "iwasm/aot/aot_intrinsic.c",                                               reloc_c,
+            "iwasm/libraries/thread-mgr/thread_manager.c",                             plat_c,
             "shared/platform/common/posix/posix_blocking_op.c",                        "shared/platform/common/posix/posix_malloc.c",
             "shared/platform/common/posix/posix_memmap.c",                             "shared/platform/common/posix/posix_sleep.c",
             "shared/platform/common/posix/posix_thread.c",                             "shared/platform/common/posix/posix_time.c",
@@ -955,17 +1022,21 @@ fn wamr_link(b: *std.Build, module: *std.Build.Module) void {
             "shared/mem-alloc/mem_alloc.c",                                            "shared/mem-alloc/ems/ems_alloc.c",
             "shared/mem-alloc/ems/ems_gc.c",                                           "shared/mem-alloc/ems/ems_hmu.c",
             "shared/mem-alloc/ems/ems_kfc.c",
-            // WASI.
-                                                     "iwasm/libraries/libc-wasi/libc_wasi_wrapper.c",
+            "iwasm/libraries/libc-wasi/libc_wasi_wrapper.c",
             "iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/blocking_op.c", "iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c",
             "iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/random.c",      "iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/str.c",
             "shared/platform/common/posix/posix_file.c",                               "shared/platform/common/posix/posix_clock.c",
             "shared/platform/common/posix/posix_socket.c",                             "shared/platform/common/libc-util/libc_errno.c",
         },
-        .flags = &flags,
+        .flags = flags,
     });
-    // The deadline's interrupt, through WAMR's own headers.
-    module.addCSourceFile(.{ .file = b.path("src/wasm_interrupt.c"), .flags = &flags });
+    if (is_macos) {
+        module.addCSourceFile(.{
+            .file = wamr.path("core/shared/platform/common/memory/mremap.c"),
+            .flags = flags,
+        });
+    }
+    module.addCSourceFile(.{ .file = b.path("src/wasm_interrupt.c"), .flags = flags });
     module.link_libc = true;
 }
 

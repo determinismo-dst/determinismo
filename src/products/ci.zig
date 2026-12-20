@@ -17,6 +17,7 @@
 //! Exit status: 0 every shard passed, 1 one failed (or the job could not run), 2 one was flaky
 //! (0 with --flaky-passes).
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const Client = @import("serve_client.zig").Client;
 const sleep_ms = @import("serve_client.zig").sleep_ms;
@@ -580,14 +581,14 @@ fn shell_quote(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const 
 
 fn working_directory(arena: std.mem.Allocator) ![]const u8 {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const size = std.os.linux.getcwd(&buffer, buffer.len);
-    if (std.os.linux.errno(size) != .SUCCESS) return error.NoWorkingDirectory;
+    const size = linux.getcwd(&buffer, buffer.len);
+    if (linux.errno(size) != .SUCCESS) return error.NoWorkingDirectory;
     return arena.dupe(u8, std.mem.sliceTo(&buffer, 0));
 }
 
 fn monotonic_ns() u64 {
-    var now: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &now);
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &now);
     return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
 }
 

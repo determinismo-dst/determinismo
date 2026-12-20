@@ -30,7 +30,7 @@
 //! inside one; an invocation left open (its driver stopped mid-call) is closed as info.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const sdk = @import("determinismo.zig");
 const schema = @import("schema.zig");
 const tcp = @import("tcp");

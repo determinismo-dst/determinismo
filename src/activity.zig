@@ -10,7 +10,7 @@
 //! milliseconds (CLOCK_REALTIME: the same in every process). serve bins them by minute
 //! (`minutes`).
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 
 /// `holder_save`: a holder's files written to disk (holders.zig's saves, their writeback started),

@@ -15,7 +15,7 @@
 //! advisor and writes none.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const labels_max = 256;
 pub const name_size_max = 96;

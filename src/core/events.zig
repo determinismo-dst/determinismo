@@ -6,7 +6,7 @@
 //! reserves once at startup (`parse_buffer_size`) and that is reset for every event.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 /// A timeline's properties: a CI shard's tests are each one (a run's whole, every shard's, is
 /// report.zig's aggregate_count_max). Events lives on stacks in tests: 4,096 is 1.8 MB.

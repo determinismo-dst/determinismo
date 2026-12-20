@@ -11,7 +11,7 @@
 //! connection's target, bytes each way and end are kept in the machine's egress.jsonl.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const Machine = @import("machine.zig");
 
 /// A frame's bytes at most: base64 of it, the FIFO's path and `action det:send` stay under a

@@ -9,8 +9,9 @@ const std = @import("std");
 const guest_memory = @import("guest_memory.zig");
 const GuestMemory = guest_memory.GuestMemory;
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const kvm = @import("kvm.zig");
+const hvf = @import("hvf.zig");
 const boot = @import("boot.zig");
 const cpuid = @import("cpuid.zig");
 const Serial = @import("serial.zig");
@@ -30,6 +31,16 @@ const protocol = @import("protocol");
 kvm_fd: linux.fd_t,
 vm_fd: linux.fd_t,
 vcpu_fd: linux.fd_t,
+hvf_handle: if (hvf.enabled) hvf.VmHandle else void = if (hvf.enabled) .{} else {},
+hvf_pl011: if (hvf.enabled) hvf.Pl011 else void = if (hvf.enabled) .{} else {},
+hvf_vtime_ns: u64 = 0,
+hvf_branches: u64 = 0,
+hvf_timer_armed: bool = false,
+hvf_timer_deadline_ns: u64 = 0,
+hvf_timer_irq_pending: bool = false,
+hvf_action_irq_pending: bool = false,
+hvf_quantum: u64 = 10000,
+hvf_ns_per_branch: u64 = 10,
 memory_fd: linux.fd_t,
 /// False for branches: their memory_fd belongs to the snapshot they map copy-on-write.
 memory_fd_owned: bool,
@@ -600,8 +611,11 @@ pub const determinism_abi: u32 = 1;
 /// quarter of a busy YugabyteDB guest's (75,000 in 6 s, srv3 2026-10-27). And a PIT count in
 /// one 16-bit write, not two (the guest kernel's det_pit_word, guest/kernel/patches): one exit
 /// per timer reprogram.
-pub const cmdline_deterministic = "nolapic_timer hpet=disable clocksource=tsc tsc=reliable " ++
-    "random.trust_bootloader=on random.trust_cpu=off io_delay=none det_pit_word=1";
+pub const cmdline_deterministic = if (hvf.enabled)
+    "console=ttyAMA0 earlycon=pl011,0x09000000 nokaslr clocksource=det_clock random.trust_bootloader=on random.trust_cpu=off panic=-1"
+else
+    "nolapic_timer hpet=disable clocksource=tsc tsc=reliable " ++
+        "random.trust_bootloader=on random.trust_cpu=off io_delay=none det_pit_word=1";
 
 /// QEMU's isa-debug-exit convention: a guest write of v to this port ends the run with status v.
 pub const port_debug_exit: u16 = 0x501;
@@ -725,6 +739,11 @@ fn cpuid_set_apic(vm: *VM, fd: linux.fd_t, apic_id: u32) !void {
 const msr_tsc = 0x10;
 
 fn host_rdtsc() u64 {
+    if (@import("builtin").cpu.arch != .x86_64) {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
     var low: u32 = undefined;
     var high: u32 = undefined;
     asm volatile ("rdtsc"
@@ -763,8 +782,10 @@ pub fn init_from_snapshot(vm: *VM, options: *const Options, snapshot: *const Sna
     try snapshot.restore(vm);
     vm.timeline_cmdline = options.cmdline;
     try vm.det_enable(options, .{ .tsc_base = snapshot.tsc });
-    var xinuse = snapshot.xinuse;
-    _ = try kvm.ioctl(vm.vcpu_fd, kvm.DET_SET_XINUSE, @intFromPtr(&xinuse));
+    if (!hvf.enabled) {
+        var xinuse = snapshot.xinuse;
+        _ = try kvm.ioctl(vm.vcpu_fd, kvm.DET_SET_XINUSE, @intFromPtr(&xinuse));
+    }
     if (options.cpu_modulation) {
         vm.modulation = if (options.from_hold != null) snapshot.modulation.? else .{
             .stretch_ns_min = options.modulation_stretch_ns[0],
@@ -802,6 +823,13 @@ fn branch_action_make(vm: *VM, snapshot: *const Snapshot) []const u8 {
 
 pub fn deinit(vm: *VM) void {
     vm.serial.flush();
+    if (hvf.enabled) {
+        vm.hvfClose();
+        _ = linux.munmap(vm.memory.ptr, vm.memory.len);
+        if (vm.memory_fd_owned and !vm.frozen) _ = linux.close(vm.memory_fd);
+        vm.* = undefined;
+        return;
+    }
     vm.rdtsc_log_write();
     _ = linux.munmap(@ptrCast(vm.run), vm.run_size);
     _ = linux.close(vm.vcpu_fd);
@@ -822,9 +850,9 @@ fn init_machine(vm: *VM, options: *const Options) !void {
     assert(options.tsc_per_branch > 0);
     vm.* = .{
         .progress = options.progress,
-        .kvm_fd = try open_kvm(),
-        .vm_fd = undefined,
-        .vcpu_fd = undefined,
+        .kvm_fd = if (hvf.enabled) -1 else try open_kvm(),
+        .vm_fd = if (hvf.enabled) -1 else undefined,
+        .vcpu_fd = if (hvf.enabled) -1 else undefined,
         .memory_fd = undefined,
         .memory_fd_owned = undefined,
         .memory = undefined,
@@ -901,6 +929,7 @@ fn init_machine(vm: *VM, options: *const Options) !void {
     for (options.disks, vm.blocks[0..options.disks.len]) |disk, *block| {
         block.init(disk.fd, disk.size);
     }
+    if (hvf.enabled) return;
     const version = try kvm.ioctl(vm.kvm_fd, kvm.GET_API_VERSION, 0);
     if (version != kvm.api_version) return error.KVMVersion;
     vm.vm_fd = try kvm.ioctl_fd(vm.kvm_fd, kvm.CREATE_VM, 0);
@@ -908,6 +937,7 @@ fn init_machine(vm: *VM, options: *const Options) !void {
 }
 
 fn init_vcpu(vm: *VM, cpuid_table: ?[]const kvm.CpuidEntry2, cpuid_msrs: []const kvm.MsrEntry, guest_cpu: GuestCpu) !void {
+    if (hvf.enabled) return;
     vm.vcpu_fd = try kvm.ioctl_fd(vm.vm_fd, kvm.CREATE_VCPU, 0);
     vm.run_size = try kvm.ioctl(vm.kvm_fd, kvm.GET_VCPU_MMAP_SIZE, 0);
     assert(vm.run_size >= @sizeOf(kvm.Run));
@@ -926,6 +956,13 @@ fn init_vcpu(vm: *VM, cpuid_table: ?[]const kvm.CpuidEntry2, cpuid_msrs: []const
 
 fn det_enable(vm: *VM, options: *const Options, start: struct { tsc_base: u64 }) !void {
     assert(vm.deterministic);
+    if (hvf.enabled) {
+        vm.hvf_vtime_ns = start.tsc_base / tsc_per_ns;
+        vm.hvf_branches = 0;
+        vm.hvf_ns_per_branch = @max(1, options.tsc_per_branch / tsc_per_ns);
+        vm.state_cached = null;
+        return;
+    }
     var config = kvm.DetConfig{
         .event = options.branch_event,
         .tsc_base = start.tsc_base,
@@ -997,6 +1034,10 @@ fn init_memory_map(vm: *VM, sharing: linux.MAP_TYPE, memory_size: u64) !void {
     // assumed). Advice only: refused or ignored, the guest runs on 4 KB pages as before.
     if (std.c.getenv("DETERMINISMO_HUGEPAGES")) |value| {
         if (value[0] == '1') _ = linux.madvise(@ptrFromInt(address), memory_size, linux.MADV.HUGEPAGE);
+    }
+    if (hvf.enabled) {
+        try hvf.vmInit(vm.memory, &vm.hvf_handle);
+        return;
     }
     // One mapping, two guest ranges: below the 32-bit hole, and from 4 GiB (GuestMemory).
     const guest = GuestMemory{ .bytes = vm.memory };
@@ -1153,6 +1194,7 @@ fn arch_capabilities_portable_set(vcpu_fd: linux.fd_t) !void {
 pub const GuestCpu = enum { host, vm_v1 };
 
 pub fn cpuid_table_host(entries: []kvm.CpuidEntry2, msrs: []kvm.MsrEntry, guest_cpu: GuestCpu) !struct { entries: u32, msrs: u32 } {
+    if (hvf.enabled) return .{ .entries = 0, .msrs = 0 };
     assert(entries.len >= cpuid_entries_max);
     assert(msrs.len >= cpuid.pinned_msrs.len);
     const kvm_fd = linux.open("/dev/kvm", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
@@ -1186,6 +1228,24 @@ pub fn cpuid_table_host(entries: []kvm.CpuidEntry2, msrs: []kvm.MsrEntry, guest_
 }
 
 fn init_boot(vm: *VM, options: *const Options) !void {
+    if (hvf.enabled) {
+        var rng_seed: [64]u8 = undefined;
+        var prng: std.Random.DefaultPrng = .init(options.seed);
+        prng.random().bytes(&rng_seed);
+        var cmd_buf: [4096]u8 = undefined;
+        const cmd_len = @min(options.cmdline.len, cmd_buf.len - 1);
+        @memcpy(cmd_buf[0..cmd_len], options.cmdline[0..cmd_len]);
+        cmd_buf[cmd_len] = 0;
+        try hvf.bootLinux(
+            &vm.hvf_handle,
+            options.kernel,
+            options.initrd,
+            cmd_buf[0..cmd_len :0],
+            vm.block_count,
+            &rng_seed,
+        );
+        return;
+    }
     var boot_options = boot.Options{
         .kernel = options.kernel,
         .initrd = options.initrd,
@@ -1239,6 +1299,7 @@ pub fn run_until_exit(vm: *VM) !Outcome {
 /// The VM's event loop: it ends only when the guest powers off, reboots or fails.
 fn run_loop(vm: *VM) !Outcome {
     assert(!vm.frozen);
+    if (hvf.enabled) return vm.run_loop_hvf();
     defer vm.serial.flush();
     while (true) {
         if (vm.over_limit) return .hung;
@@ -1627,6 +1688,12 @@ const FutexLock = struct {
 
 pub fn det_state(vm: *VM) !kvm.DetState {
     assert(vm.deterministic);
+    if (hvf.enabled) {
+        var st = std.mem.zeroes(kvm.DetState);
+        st.tsc = vm.hvf_vtime_ns * tsc_per_ns;
+        st.branches = vm.hvf_branches;
+        return st;
+    }
     if (vm.state_cached) |state| return state;
     var state: kvm.DetState = undefined;
     _ = try kvm.ioctl(vm.vcpu_fd, kvm.DET_GET_STATE, @intFromPtr(&state));
@@ -2640,6 +2707,11 @@ fn steps_next(vm: *VM) !?Outcome {
 /// Arms (or with 0 cancels, together with any soft deadline) the exact branch-count stop.
 pub fn target_set(vm: *VM, target_branches: u64) !void {
     assert(vm.deterministic);
+    if (hvf.enabled) {
+        vm.target_branches = target_branches;
+        if (target_branches == 0) vm.soft_tsc = 0;
+        return;
+    }
     var target = target_branches;
     _ = try kvm.ioctl(vm.vcpu_fd, kvm.DET_SET_TARGET, @intFromPtr(&target));
     if (target_branches == 0) try vm.soft_set(0);
@@ -2647,6 +2719,10 @@ pub fn target_set(vm: *VM, target_branches: u64) !void {
 }
 
 fn soft_set(vm: *VM, soft_tsc: u64) !void {
+    if (hvf.enabled) {
+        vm.soft_tsc = soft_tsc;
+        return;
+    }
     var soft = soft_tsc;
     _ = try kvm.ioctl(vm.vcpu_fd, kvm.DET_SET_SOFT_TSC, @intFromPtr(&soft));
     vm.soft_tsc = soft_tsc;
@@ -2870,6 +2946,7 @@ fn disk_index(vm: *const VM, address: u64) ?u32 {
 
 /// Kernel parameters announcing `count` disks to the guest's virtio_mmio driver.
 pub fn disks_cmdline(arena: std.mem.Allocator, count: u32) ![]const u8 {
+    if (hvf.enabled) return "";
     assert(count <= disks_max);
     var parts: [disks_max][]const u8 = undefined;
     for (parts[0..count], 0..) |*part, index| {
@@ -3006,12 +3083,10 @@ fn condition_matches(vm: *VM, condition: *const query.Condition, moment_now: Eve
 }
 
 /// One request from the guest module: a page holding { op: u32, len: u32, result: u64, data }.
-fn handle_request(vm: *VM, address: u32) !void {
+fn handle_request(vm: *VM, address: u64) !void {
     if (address % page_size != 0) return error.BadGuestRequest;
-    // The guest module's page is below 4 GiB (its doorbell carries 32 bits): low RAM.
     const guest = GuestMemory{ .bytes = vm.memory };
-    if (address + page_size > guest.low_size()) return error.BadGuestRequest;
-    const page = vm.memory[address..][0..page_size];
+    const page = guest.range(address, page_size) orelse return error.BadGuestRequest;
     const operation = std.mem.readInt(u32, page[0..4], .little);
     const size = std.mem.readInt(u32, page[4..8], .little);
     if (size > page_size - request_header_size) return error.BadGuestRequest;
@@ -3994,15 +4069,21 @@ fn trace(vm: *VM, comptime kind: []const u8, value: u64) !void {
     const fd = vm.trace_fd orelse return;
     assert(vm.deterministic);
     const state = try vm.det_state();
-    var regs: kvm.Regs = undefined;
-    _ = try kvm.ioctl(vm.vcpu_fd, kvm.GET_REGS, @intFromPtr(&regs));
     var line_buffer: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&line_buffer, kind ++ " {d} branches={d} rip={x} rdtsc={d} " ++
-        "steps={d} overflows={d} soft={d} drifts={d} drift={d}\n", .{
-        value,            state.branches,  regs.rip,         state.rdtsc_exits,
-        state.mtf_steps,  state.overflows, state.soft_exits, state.drifts,
-        state.drift_last,
-    }) catch unreachable;
+    const line = if (hvf.enabled)
+        std.fmt.bufPrint(&line_buffer, kind ++ " {d} branches={d} vtime_ns={d} armed={d} deadline={d}\n", .{
+            value, state.branches, vm.hvf_vtime_ns, @intFromBool(vm.hvf_timer_armed), vm.hvf_timer_deadline_ns,
+        }) catch unreachable
+    else blk: {
+        var regs: kvm.Regs = undefined;
+        _ = try kvm.ioctl(vm.vcpu_fd, kvm.GET_REGS, @intFromPtr(&regs));
+        break :blk std.fmt.bufPrint(&line_buffer, kind ++ " {d} branches={d} rip={x} rdtsc={d} " ++
+            "steps={d} overflows={d} soft={d} drifts={d} drift={d}\n", .{
+            value,            state.branches,  regs.rip,         state.rdtsc_exits,
+            state.mtf_steps,  state.overflows, state.soft_exits, state.drifts,
+            state.drift_last,
+        }) catch unreachable;
+    };
     _ = linux.write(fd, line.ptr, line.len); // Best effort: a debugging aid.
 }
 
@@ -4038,6 +4119,16 @@ fn rdtsc_log_write(vm: *VM) void {
 }
 
 fn irq_pulse(vm: *VM, irq: u32) !void {
+    if (hvf.enabled) {
+        if (irq == irq_action) {
+            vm.hvf_action_irq_pending = true;
+            hvf.setSpi(hvf.action_intid, true);
+        } else if (irq == PIT.irq) {
+            vm.hvf_timer_irq_pending = true;
+            hvf.setSpi(hvf.timer_intid, true);
+        }
+        return;
+    }
     assert(irq < 16);
     var level = kvm.IrqLevel{ .irq = irq, .level = 1 };
     _ = try kvm.ioctl(vm.vm_fd, kvm.IRQ_LINE, @intFromPtr(&level));
@@ -4058,5 +4149,340 @@ fn syscall(result: usize) !usize {
             std.log.err("syscall failed: {s}", .{@tagName(errno)});
             return error.SyscallFailed;
         },
+    }
+}
+
+pub fn hvfClose(vm: *VM) void {
+    if (!hvf.enabled) return;
+    hvf.vmDeinit(&vm.hvf_handle);
+}
+
+pub fn hvfSaveState(vm: *VM, out: *hvf.SnapshotState) !void {
+    if (!hvf.enabled) unreachable;
+    try hvf.saveState(&vm.hvf_handle, out);
+    out.timer_armed = @intFromBool(vm.hvf_timer_armed);
+    out.timer_irq_pending = @intFromBool(vm.hvf_timer_irq_pending);
+    out.action_irq_pending = @intFromBool(vm.hvf_action_irq_pending);
+    out.timer_deadline_ns = vm.hvf_timer_deadline_ns;
+    out.vtime_ns = vm.hvf_vtime_ns;
+    out.branches = vm.hvf_branches;
+    out.pl011_cr = vm.hvf_pl011.cr;
+    out.pl011_imsc = vm.hvf_pl011.imsc;
+    out.pl011_ris = vm.hvf_pl011.ris;
+    out.pl011_lcr_h = vm.hvf_pl011.lcr_h;
+    out.pl011_ibrd = vm.hvf_pl011.ibrd;
+    out.pl011_fbrd = vm.hvf_pl011.fbrd;
+    out.pl011_ifls = vm.hvf_pl011.ifls;
+}
+
+pub fn hvfRestoreState(vm: *VM, in: *const hvf.SnapshotState) !void {
+    if (!hvf.enabled) unreachable;
+    try hvf.restoreState(&vm.hvf_handle, in);
+    vm.hvf_timer_armed = in.timer_armed != 0;
+    vm.hvf_timer_irq_pending = in.timer_irq_pending != 0;
+    vm.hvf_action_irq_pending = in.action_irq_pending != 0;
+    vm.hvf_timer_deadline_ns = in.timer_deadline_ns;
+    vm.hvf_vtime_ns = in.vtime_ns;
+    vm.hvf_branches = 0;
+    vm.hvf_pl011 = .{
+        .cr = in.pl011_cr,
+        .imsc = in.pl011_imsc,
+        .ris = in.pl011_ris,
+        .lcr_h = in.pl011_lcr_h,
+        .ibrd = in.pl011_ibrd,
+        .fbrd = in.pl011_fbrd,
+        .ifls = in.pl011_ifls,
+    };
+    if (vm.hvf_timer_irq_pending) hvf.setSpi(hvf.timer_intid, true);
+    if (vm.hvf_action_irq_pending) hvf.setSpi(hvf.action_intid, true);
+    vm.hvf_pl011.updateIrq();
+    for (0..vm.block_count) |i| {
+        if (vm.blocks[i].interrupt_status != 0) hvf.setSpi(hvf.virtio_intid_base + @as(u32, @intCast(i)), true);
+    }
+}
+
+fn hvfUpdateProgress(vm: *VM) void {
+    if (vm.progress) |slot| {
+        if (vm.hvf_vtime_ns >= vm.progress_next_ns) {
+            @atomicStore(u64, slot, vm.hvf_vtime_ns, .monotonic);
+            vm.progress_next_ns = vm.hvf_vtime_ns + std.time.ns_per_s;
+        }
+    }
+}
+
+fn hvfCheckTimerAndCheckpoints(vm: *VM) !void {
+    vm.hvfUpdateProgress();
+    if (vm.vtime_limit_tsc) |limit| {
+        if (vm.hvf_vtime_ns * tsc_per_ns >= limit) vm.over_limit = true;
+    }
+    if (vm.events.log_fd != null and vm.hvf_vtime_ns >= vm.checkpoint_next_ns) {
+        const now = try vm.moment();
+        vm.events.checkpoint(now);
+        vm.checkpoint_next_ns = (now.vtime_ns / checkpoint_interval_ns + 1) * checkpoint_interval_ns;
+    }
+    if (vm.hvf_timer_armed and !vm.hvf_timer_irq_pending and vm.hvf_vtime_ns >= vm.hvf_timer_deadline_ns) {
+        vm.hvf_timer_armed = false;
+        vm.hvf_timer_irq_pending = true;
+        vm.stats.timer_fires += 1;
+        hvf.setSpi(hvf.timer_intid, true);
+    }
+}
+
+fn hvfHandlePl011(vm: *VM, offset: u64, is_write: bool, val: *u64) !void {
+    if (!hvf.enabled) unreachable;
+    if (is_write) {
+        switch (offset) {
+            0x000 => {
+                _ = vm.serial.write(Serial.port_base, @truncate(val.*));
+                if (vm.serial.line_done) try vm.console_line();
+                vm.hvf_pl011.ris |= (1 << 5); // TXRIS
+                vm.hvf_pl011.updateIrq();
+            },
+            0x024 => vm.hvf_pl011.ibrd = @truncate(val.*),
+            0x028 => vm.hvf_pl011.fbrd = @truncate(val.*),
+            0x02c => vm.hvf_pl011.lcr_h = @truncate(val.*),
+            0x030 => vm.hvf_pl011.cr = @truncate(val.*),
+            0x034 => vm.hvf_pl011.ifls = @truncate(val.*),
+            0x038 => {
+                vm.hvf_pl011.imsc = @truncate(val.*);
+                vm.hvf_pl011.updateIrq();
+            },
+            0x044 => {
+                vm.hvf_pl011.ris &= ~@as(u32, @truncate(val.*));
+                vm.hvf_pl011.updateIrq();
+            },
+            else => {},
+        }
+    } else {
+        val.* = switch (offset) {
+            0x000 => 0,
+            0x018 => 0x90, // TXFE | RXFE
+            0x024 => vm.hvf_pl011.ibrd,
+            0x028 => vm.hvf_pl011.fbrd,
+            0x02c => vm.hvf_pl011.lcr_h,
+            0x030 => vm.hvf_pl011.cr,
+            0x034 => vm.hvf_pl011.ifls,
+            0x038 => vm.hvf_pl011.imsc,
+            0x03c => vm.hvf_pl011.ris,
+            0x040 => vm.hvf_pl011.ris & vm.hvf_pl011.imsc,
+            0xfe0 => 0x11,
+            0xfe4 => 0x10,
+            0xfe8 => 0x14,
+            0xfec => 0x00,
+            0xff0 => 0x0d,
+            0xff4 => 0xf0,
+            0xff8 => 0x05,
+            0xffc => 0xb1,
+            else => 0,
+        };
+    }
+}
+
+fn hvfHandleIdle(vm: *VM) !?Outcome {
+    vm.stats.exits.getPtr(.hlt).* += 1;
+    var next_ns: ?u64 = null;
+    if (vm.hvf_timer_armed and !vm.hvf_timer_irq_pending) {
+        next_ns = vm.hvf_timer_deadline_ns;
+    }
+    if (!vm.moment_reached) if (vm.moment_tsc) |mtsc| {
+        const m_ns = mtsc / tsc_per_ns;
+        if (next_ns == null or m_ns < next_ns.?) next_ns = m_ns;
+    };
+    if (vm.hold_tsc) |htsc| {
+        const h_ns = htsc / tsc_per_ns;
+        if (next_ns == null or h_ns < next_ns.?) next_ns = h_ns;
+    }
+    if (next_ns) |target| {
+        if (vm.hvf_vtime_ns < target) vm.hvf_vtime_ns = target;
+    } else {
+        vm.hvf_vtime_ns += 1_000_000;
+    }
+    try vm.hvfCheckTimerAndCheckpoints();
+    if (vm.over_limit) return .hung;
+    if (!vm.moment_reached) if (vm.moment_tsc) |mtsc| {
+        if (vm.hvf_vtime_ns * tsc_per_ns >= mtsc) {
+            if (try vm.moment_arrive()) |outcome| return outcome;
+        }
+    };
+    if (vm.hold_tsc) |htsc| {
+        if (vm.hvf_vtime_ns * tsc_per_ns >= htsc) {
+            vm.hold_tsc = null;
+            try vm.hold_reach(.{ .idle = true });
+        }
+    }
+    return null;
+}
+
+fn run_loop_hvf(vm: *VM) !Outcome {
+    if (!hvf.enabled) unreachable;
+    defer vm.serial.flush();
+    while (true) {
+        if (vm.over_limit) return .hung;
+        if (vm.steps_live) try vm.steps_poll();
+        if (vm.session_over) return .command_done;
+        if (vm.idle_pending) {
+            vm.idle_pending = false;
+            if (try vm.hvfHandleIdle()) |outcome| return outcome;
+            continue;
+        }
+        vm.hvfUpdateProgress();
+        vm.state_cached = null;
+
+        var ex: hvf.Exit = .{};
+        hvf.run(&vm.hvf_handle, &ex) catch {
+            std.log.err("hvf_run failed: ec=0x{x} syn=0x{x} pc=0x{x} ipa=0x{x}", .{
+                ex.ec, ex.syndrome, ex.pc, ex.ipa,
+            });
+            return .{ .failed = "HVF VM exit error" };
+        };
+
+        switch (ex.kind) {
+            hvf.exit_psci_off, hvf.exit_psci_reset => return .shutdown,
+            hvf.exit_canceled => {
+                vm.stats.exits.getPtr(.intr).* += 1;
+                continue;
+            },
+            hvf.exit_wfi => {
+                if (try vm.hvfHandleIdle()) |outcome| return outcome;
+            },
+            hvf.exit_mmio => {
+                vm.stats.exits.getPtr(.mmio).* += 1;
+                var val: u64 = ex.val;
+                const len: usize = @intCast(@min(ex.len, 8));
+                if (ex.ipa >= hvf.pl011_base and ex.ipa < hvf.pl011_base + hvf.pl011_size) {
+                    vm.stats.exits.getPtr(.io_serial).* += 1;
+                    try vm.hvfHandlePl011(ex.ipa - hvf.pl011_base, ex.is_write != 0, &val);
+                } else if (vm.disk_index(ex.ipa)) |index| {
+                    const block = &vm.blocks[index];
+                    const offset = ex.ipa - VirtioBlock.address_base - index * VirtioBlock.address_size;
+                    var bytes: [8]u8 = @splat(0);
+                    if (ex.is_write == 0) {
+                        block.read(offset, bytes[0..len]);
+                        val = std.mem.readInt(u64, &bytes, .little);
+                    } else {
+                        std.mem.writeInt(u64, &bytes, val, .little);
+                        if (block.write(offset, bytes[0..len], .{ .bytes = vm.memory })) {
+                            try vm.trace("disk", index);
+                        }
+                        hvf.setSpi(hvf.virtio_intid_base + index, block.interrupt_status != 0);
+                    }
+                } else if (ex.is_write == 0) {
+                    val = 0;
+                }
+                hvf.mmioComplete(&vm.hvf_handle, &ex, val);
+            },
+            hvf.exit_hvc => {
+                if (ex.imm != hvf.det_hvc_imm) {
+                    std.log.err("unexpected HVC imm=0x{x} x0=0x{x}", .{ ex.imm, ex.x0 });
+                    return .{ .failed = "unexpected HVC" };
+                }
+                switch (ex.x0) {
+                    hvf.hc_quantum => {
+                        vm.hvf_branches += ex.x1;
+                        vm.hvf_vtime_ns += ex.x1 * vm.hvf_ns_per_branch;
+                        try vm.hvfCheckTimerAndCheckpoints();
+                        hvf.setHvcRet(&vm.hvf_handle, vm.hvf_quantum, vm.hvf_vtime_ns, 0);
+                        if (vm.over_limit) return .hung;
+                        if (!vm.moment_reached) if (vm.moment_tsc) |mtsc| {
+                            if (vm.hvf_vtime_ns * tsc_per_ns >= mtsc) {
+                                if (try vm.moment_arrive()) |outcome| return outcome;
+                            }
+                        };
+                        if (vm.hold_tsc) |htsc| {
+                            if (vm.hvf_vtime_ns * tsc_per_ns >= htsc) {
+                                vm.hold_tsc = null;
+                                try vm.hold_reach(.{ .idle = false });
+                            }
+                        }
+                    },
+                    hvf.hc_clock => {
+                        if (ex.x1 > 0) {
+                            vm.hvf_branches += ex.x1;
+                            vm.hvf_vtime_ns += ex.x1 * vm.hvf_ns_per_branch;
+                        } else {
+                            vm.hvf_vtime_ns += 100;
+                        }
+                        try vm.hvfCheckTimerAndCheckpoints();
+                        hvf.setHvcRet(&vm.hvf_handle, vm.hvf_vtime_ns, vm.hvf_branches, vm.hvf_quantum);
+                    },
+                    hvf.hc_set_timer => {
+                        if (ex.x1 == 0) {
+                            vm.hvf_timer_armed = false;
+                            vm.hvf_timer_deadline_ns = 0;
+                        } else {
+                            vm.hvf_timer_armed = true;
+                            vm.hvf_timer_deadline_ns = vm.hvf_vtime_ns + ex.x1;
+                        }
+                        try vm.trace("set_timer", ex.x1);
+                        hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
+                    },
+                    hvf.hc_ack_timer => {
+                        vm.hvf_timer_irq_pending = false;
+                        hvf.setSpi(hvf.timer_intid, false);
+                        hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
+                    },
+                    hvf.hc_ack_action => {
+                        vm.hvf_action_irq_pending = false;
+                        hvf.setSpi(hvf.action_intid, false);
+                        hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
+                    },
+                    hvf.hc_idle => {
+                        hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
+                        if (try vm.hvfHandleIdle()) |outcome| return outcome;
+                    },
+                    hvf.hc_exit => {
+                        return .{ .debug_exit = @truncate(ex.x1) };
+                    },
+                    hvf.hc_doorbell => {
+                        if (ex.x2 > 0) {
+                            vm.hvf_branches += ex.x2;
+                            vm.hvf_vtime_ns += ex.x2 * vm.hvf_ns_per_branch;
+                        }
+                        const setup_was_complete = vm.events.setup_complete != null;
+                        try vm.handle_request(ex.x1);
+                        try vm.hvfCheckTimerAndCheckpoints();
+                        try vm.hold_notice();
+                        // Set return registers before any snapshot/stop so restored branches resume cleanly.
+                        hvf.setHvcRet(&vm.hvf_handle, vm.hvf_quantum, vm.hvf_vtime_ns, 0);
+                        if (vm.until_hit and !vm.moment_reached) {
+                            if (try vm.moment_arrive()) |outcome| return outcome;
+                        }
+                        if (vm.end_hit and !vm.moment_reached) {
+                            vm.end_hit = false;
+                            std.debug.print("[determinismo] the scenario ended: held here, the next step from its end\n", .{});
+                            if (try vm.moment_arrive()) |outcome| return outcome;
+                        }
+                        if (vm.strategy_ended) return .strategy_ended;
+                        const step_ended = if (vm.exec_background)
+                            vm.events.last_event_is("exec_start")
+                        else
+                            vm.events.last_event_is("exec_done");
+                        const command_finished = step_ended and vm.events.count != vm.exec_done_handled and
+                            vm.moment_reached and !vm.stepping;
+                        if (command_finished) vm.exec_done_handled = vm.events.count;
+                        if (command_finished and (vm.moment_commands_rest.len > 0 or try vm.steps_read())) {
+                            try vm.moment_command_next();
+                        } else if (command_finished) {
+                            if (vm.moment_command != null) {
+                                if (!vm.steps_live) vm.moment_printing = false;
+                                if (!vm.moment_continue) return .command_done;
+                            }
+                        }
+                        if (vm.stop_at_setup_complete) {
+                            const setup_is_complete = vm.events.setup_complete != null;
+                            if (!setup_was_complete and setup_is_complete) return .setup_complete;
+                        }
+                    },
+                    else => {
+                        std.log.err("unknown DET hypercall {d}", .{ex.x0});
+                        return .{ .failed = "unknown DET hypercall" };
+                    },
+                }
+            },
+            else => {
+                vm.stats.exits.getPtr(.other).* += 1;
+                return .{ .failed = "unhandled HVF exit" };
+            },
+        }
     }
 }

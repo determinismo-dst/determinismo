@@ -24,6 +24,7 @@
 //!     mcp                                     the same as MCP tools, over stdio, for an agent
 //! Each answers JSON on stdout.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const Client = @import("serve_client.zig").Client;
 
@@ -430,8 +431,8 @@ fn files_path(arena: std.mem.Allocator, machine: u32, node: []const u8, path: []
 fn absolute(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(path)) return path;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const size = std.os.linux.getcwd(&buffer, buffer.len);
-    if (std.os.linux.errno(size) != .SUCCESS) return error.NoWorkingDirectory;
+    const size = linux.getcwd(&buffer, buffer.len);
+    if (linux.errno(size) != .SUCCESS) return error.NoWorkingDirectory;
     return std.fs.path.resolve(arena, &.{ std.mem.sliceTo(&buffer, 0), path });
 }
 
@@ -444,8 +445,8 @@ fn shell_quote(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const 
 }
 
 fn monotonic_ns() u64 {
-    var now: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &now);
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &now);
     return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
 }
 

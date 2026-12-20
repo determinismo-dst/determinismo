@@ -20,7 +20,7 @@ const std = @import("std");
 /// (RecordLine.declared: CE45's remainder).
 pub const state_format: u32 = 8;
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 /// Run ids are below this (serve keeps them in an array of this size).
 pub const runs_max = 4096;

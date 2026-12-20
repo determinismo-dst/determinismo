@@ -7,7 +7,7 @@
 //! (`ctx.nodes.redis.address`).
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const schema = @import("schema.zig");
 const elle = @import("elle.zig");
 const sdk = @import("determinismo.zig");

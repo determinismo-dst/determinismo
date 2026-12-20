@@ -3,7 +3,7 @@
 //! Transmit-empty interrupts go to IRQ 4 through the VM's interrupt controller.
 const std = @import("std");
 const assert = std.debug.assert;
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 
 pub const port_base: u16 = 0x3f8;
 pub const port_count: u16 = 8;

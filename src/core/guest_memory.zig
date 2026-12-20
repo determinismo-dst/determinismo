@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 /// RAM below the hole, and where RAM resumes above it.
 pub const low_size_max: u64 = 3 << 30;
 pub const high_start: u64 = 4 << 30;
+pub const arm64_ram_base: u64 = 0x4000_0000;
 
 pub const GuestMemory = struct {
     bytes: []u8,
@@ -24,6 +25,12 @@ pub const GuestMemory = struct {
     /// The host bytes of guest physical [address, address + size), when all of it is RAM in one
     /// of the two ranges; null otherwise.
     pub fn range(memory: GuestMemory, address: u64, size: u64) ?[]u8 {
+        if (@import("builtin").os.tag == .macos) {
+            if (address < arm64_ram_base) return null;
+            const offset = address - arm64_ram_base;
+            if (offset > memory.bytes.len or size > memory.bytes.len - offset) return null;
+            return memory.bytes[@intCast(offset)..][0..@intCast(size)];
+        }
         const low = memory.low_size();
         const offset = if (address < low) blk: {
             if (size > low - address) return null;

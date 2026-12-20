@@ -35,6 +35,7 @@
 //! every timeline's events, numbered in each timeline (`idx`), and each operation makes the next
 //! set as a temporary table of the request's connection.
 const std = @import("std");
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const query = @import("query.zig");
 const duckdb = @import("duckdb.zig");
@@ -408,7 +409,7 @@ const Evaluator = struct {
                 row.branch, row.index, row.vtime_ns, row.event,
             });
         }
-        const pid = std.os.linux.getpid();
+        const pid = linux.getpid();
         const at = evaluator.sets;
         const in_path = try std.fmt.allocPrint(arena, "/tmp/determinismo-events-{d}-{d}.in", .{
             pid, at,
