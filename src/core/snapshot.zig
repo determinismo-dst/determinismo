@@ -236,8 +236,8 @@ pub fn memory_read(snapshot: *const Snapshot, buffer: []u8, offset: u64) !void {
     }
 }
 
-const seek_data = 3;
-const seek_hole = 4;
+const seek_data: usize = if (@import("builtin").os.tag == .macos) 4 else 3;
+const seek_hole: usize = if (@import("builtin").os.tag == .macos) 3 else 4;
 
 /// The pages of `memory` (a branch's copy-on-write view of the root's memfd `base_fd`) that differ
 /// from the root's, in a memfd of their own (zeros written where the root's page was not): those

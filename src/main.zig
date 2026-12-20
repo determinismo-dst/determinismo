@@ -6737,6 +6737,7 @@ fn maker_start(vm: *VM, options: *const VM.Options, branches: Branches, state: *
         .options = options,
         .tape_directory = branches.arguments.tape_directory,
         .tape_buffer = state.tape_buffer,
+        .strategy = branches.exploration.strategy,
     };
 }
 
@@ -7181,7 +7182,7 @@ fn tree_judge_end(
         const tapes = branches.arguments.tape_directory;
         var replayed: NodeMaking = .{ .back = making.back, .parent = making.parent, .tape_directory = tapes, .chain_from = making.chain_from };
         const parent_recorded = try Recorded.load(arena, tapes, making.parent.index, making.parent.seed, state.tape_buffer);
-        try node_make_start(arena, vm, options, &replayed, parent_recorded);
+        try node_make_start(arena, vm, options, &replayed, parent_recorded, branches.exploration.strategy);
         node_make_finish(&replayed);
         const replay_node = replayed.snapshot orelse continue;
         snapshots_compare(making.back, held_node, replay_node);
@@ -8186,6 +8187,7 @@ fn node_make_start(
     making: *NodeMaking,
     /// The parent, recorded (its seed and its tape, loaded before the fork).
     parent_recorded: Recorded,
+    explorer_strategy: ?*Strategies,
 ) !void {
     var pair: [2]i32 = undefined;
     const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
@@ -8197,6 +8199,7 @@ fn node_make_start(
     if (linux.errno(pid) != .SUCCESS) return error.Fork;
     if (pid == 0) {
         child_dies_with(explorer);
+        if (explorer_strategy) |strategy| strategy.forget();
         close(pair[0]);
         const start_ms = activity.now_ms();
         // A replay to the node's moment: on a CPU of the host's (cpus.zig), until it is made.
@@ -8424,6 +8427,7 @@ const MakerStart = struct {
     options: *const VM.Options,
     tape_directory: ?[]const u8,
     tape_buffer: *tape.Overrides,
+    strategy: ?*Strategies = null,
 };
 
 /// Starts a node's maker (a replay, or a holder on disk loaded). What was decided in the
@@ -8441,7 +8445,7 @@ fn maker_begin(arena: std.mem.Allocator, start: MakerStart, making: *NodeMaking)
         });
         return false;
     };
-    try node_make_start(arena, start.vm, start.options, making, parent_recorded);
+    try node_make_start(arena, start.vm, start.options, making, parent_recorded, start.strategy);
     return true;
 }
 
