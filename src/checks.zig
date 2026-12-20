@@ -268,20 +268,33 @@ fn check_run(options: Options, name: []const u8, input: []const u8, output: []u8
     };
     var library_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
     var lines_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
-    const environment = [_:null]?[*:0]const u8{
-        "PATH=/usr/local/bin:/usr/bin:/bin",
-        try library_variable(&library_buffer),
-        // The SDKs are silent outside a guest unless told where to write: here, the pipe this
-        // reads (standard error). Without it every check's assertions were lost, Elle's verdicts
-        // among them (hunt run 1036, etcd: "Elle checked a history" never reached).
-        "DETERMINISMO_SDK_LOCAL_OUTPUT=/dev/stderr",
-        // Last: without one the list ends here.
-        if (options.lines) |table|
-            try std.fmt.bufPrintSentinel(&lines_buffer, "DETERMINISMO_LINES={s}", .{table}, 0)
-        else
-            null,
-        null,
-    };
+    const path_env: [*:0]const u8 = if (@import("builtin").os.tag == .macos)
+        environ_entry("PATH=") orelse "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    else
+        "PATH=/usr/local/bin:/usr/bin:/bin";
+    const home_env: ?[*:0]const u8 = if (@import("builtin").os.tag == .macos)
+        environ_entry("HOME=")
+    else
+        null;
+    var environment: [6:null]?[*:0]const u8 = @splat(null);
+    var env_n: usize = 0;
+    environment[env_n] = path_env;
+    env_n += 1;
+    if (home_env) |h| {
+        environment[env_n] = h;
+        env_n += 1;
+    }
+    environment[env_n] = try library_variable(&library_buffer);
+    env_n += 1;
+    // The SDKs are silent outside a guest unless told where to write: here, the pipe this
+    // reads (standard error). Without it every check's assertions were lost, Elle's verdicts
+    // among them (hunt run 1036, etcd: "Elle checked a history" never reached).
+    environment[env_n] = "DETERMINISMO_SDK_LOCAL_OUTPUT=/dev/stderr";
+    env_n += 1;
+    if (options.lines) |table| {
+        environment[env_n] = try std.fmt.bufPrintSentinel(&lines_buffer, "DETERMINISMO_LINES={s}", .{table}, 0);
+        env_n += 1;
+    }
     const pid = linux.fork();
     if (linux.errno(pid) != .SUCCESS) return error.Fork;
     if (pid == 0) {
@@ -309,6 +322,14 @@ fn check_run(options: Options, name: []const u8, input: []const u8, output: []u8
     const bits: u32 = @bitCast(status);
     const exit_status: u32 = if (bits & 0x7f == 0) (bits >> 8) & 0xff else 128 + (bits & 0x7f);
     return .{ .status = exit_status, .output = output[0..used] };
+}
+
+fn environ_entry(prefix: []const u8) ?[*:0]const u8 {
+    var entries: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    while (entries[0]) |entry| : (entries += 1) {
+        if (std.mem.startsWith(u8, std.mem.span(entry), prefix)) return entry;
+    }
+    return null;
 }
 
 test ran_event {

@@ -57,23 +57,10 @@
 #include <linux/wait.h>
 
 #define DET_DOORBELL_PORT 0x510
-#define DET_COM2_BASE 0x2f8
-#define DET_COM2_IRQ 3
-#define DET_RX_BUF_SIZE 8192
 #define DET_OP_EMIT 1
 #define DET_OP_RANDOM 2
 #define DET_OP_ACTION 3
 #define DET_IRQ 5
-
-static bool serial_doorbell;
-module_param(serial_doorbell, bool, 0444);
-MODULE_PARM_DESC(serial_doorbell, "Use COM2 (0x2f8, IRQ 3) framed doorbell instead of KVM port 0x510");
-
-static u8 det_rx_buf[DET_RX_BUF_SIZE];
-static unsigned int det_rx_head;
-static unsigned int det_rx_tail;
-static DEFINE_SPINLOCK(det_rx_lock);
-static DECLARE_WAIT_QUEUE_HEAD(det_rx_wq);
 #define DET_IOCTL_WAIT_ACTION 0xde01
 #define DET_IOCTL_DURABILITY_ARM 0xde02
 #define DET_IOCTL_DURABILITY_WAIT 0xde03
@@ -163,111 +150,8 @@ static long det_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
  * so without the barrier the compiler could keep values it stored before the call (or reuse
  * them afterwards) instead of reading what the VMM wrote.
  */
-static irqreturn_t det_serial_irq(int irq, void *context)
-{
-	unsigned long flags;
-	bool got = false;
-
-	spin_lock_irqsave(&det_rx_lock, flags);
-	while (inb(DET_COM2_BASE + 5) & 0x01) {
-		u8 b = inb(DET_COM2_BASE);
-		unsigned int next = (det_rx_head + 1) % DET_RX_BUF_SIZE;
-
-		if (next != det_rx_tail) {
-			det_rx_buf[det_rx_head] = b;
-			det_rx_head = next;
-		}
-		got = true;
-	}
-	spin_unlock_irqrestore(&det_rx_lock, flags);
-	if (got)
-		wake_up(&det_rx_wq);
-	return got ? IRQ_HANDLED : IRQ_NONE;
-}
-
-static void det_serial_write_bytes(const u8 *buf, size_t n)
-{
-	size_t i;
-
-	for (i = 0; i < n; i++) {
-		while (!(inb(DET_COM2_BASE + 5) & 0x20))
-			cpu_relax();
-		outb(buf[i], DET_COM2_BASE);
-	}
-}
-
-static void det_serial_read_bytes(u8 *buf, size_t n)
-{
-	size_t got = 0;
-
-	while (got < n) {
-		unsigned long flags;
-
-		wait_event(det_rx_wq, READ_ONCE(det_rx_head) != READ_ONCE(det_rx_tail));
-		spin_lock_irqsave(&det_rx_lock, flags);
-		while (got < n && det_rx_tail != det_rx_head) {
-			buf[got++] = det_rx_buf[det_rx_tail];
-			det_rx_tail = (det_rx_tail + 1) % DET_RX_BUF_SIZE;
-		}
-		spin_unlock_irqrestore(&det_rx_lock, flags);
-	}
-}
-
-static void det_serial_call(void)
-{
-	struct {
-		u8 magic[4];
-		__le32 op;
-		__le32 len;
-		__le64 result;
-		__le32 payload_len;
-	} __packed hdr;
-	struct {
-		u8 magic[4];
-		__le32 len;
-		__le64 result;
-		__le32 data_len;
-	} __packed resp;
-	u32 payload_len = 0;
-	u32 data_len;
-
-	if (req->op == DET_OP_EMIT) {
-		payload_len = req->len;
-		if (req->result == 2 && payload_len + TASK_COMM_LEN + sizeof(u32) <= DET_MAX_DATA)
-			payload_len += TASK_COMM_LEN + sizeof(u32);
-	} else if (req->op == DET_OP_RANDOM) {
-		if (req->result == 2)
-			payload_len = TASK_COMM_LEN + sizeof(u32);
-	}
-	if (payload_len > DET_MAX_DATA)
-		payload_len = DET_MAX_DATA;
-
-	memcpy(hdr.magic, "DET1", 4);
-	hdr.op = cpu_to_le32(req->op);
-	hdr.len = cpu_to_le32(req->len);
-	hdr.result = cpu_to_le64(req->result);
-	hdr.payload_len = cpu_to_le32(payload_len);
-
-	det_serial_write_bytes((const u8 *)&hdr, sizeof(hdr));
-	if (payload_len)
-		det_serial_write_bytes(req->data, payload_len);
-
-	det_serial_read_bytes((u8 *)&resp, sizeof(resp));
-	data_len = le32_to_cpu(resp.data_len);
-	if (data_len > DET_MAX_DATA)
-		data_len = DET_MAX_DATA;
-	if (data_len)
-		det_serial_read_bytes(req->data, data_len);
-	req->len = le32_to_cpu(resp.len);
-	req->result = le64_to_cpu(resp.result);
-}
-
 static void det_call(void)
 {
-	if (serial_doorbell) {
-		det_serial_call();
-		return;
-	}
 	barrier();
 	outl((u32)virt_to_phys(req), DET_DOORBELL_PORT);
 	barrier();
@@ -1008,26 +892,10 @@ static int __init det_init(void)
 	req = (struct det_request *)get_zeroed_page(GFP_KERNEL | GFP_DMA32);
 	if (!req)
 		return -ENOMEM;
-	if (serial_doorbell) {
-		outb(0x00, DET_COM2_BASE + 1); /* Disable interrupts */
-		outb(0x80, DET_COM2_BASE + 3); /* DLAB on */
-		outb(0x01, DET_COM2_BASE + 0); /* 115200 baud */
-		outb(0x00, DET_COM2_BASE + 1);
-		outb(0x03, DET_COM2_BASE + 3); /* 8N1 */
-		outb(0x07, DET_COM2_BASE + 2); /* Enable & clear FIFOs */
-		outb(0x0b, DET_COM2_BASE + 4); /* DTR + RTS + OUT2 (IRQ enable) */
-		err = request_irq(DET_COM2_IRQ, det_serial_irq, 0, "det-serial", NULL);
-		if (err) {
-			free_page((unsigned long)req);
-			return err;
-		}
-		outb(0x01, DET_COM2_BASE + 1); /* Enable RX data available IRQ */
-	} else {
-		err = request_irq(DET_IRQ, det_interrupt, 0, "determinismo", NULL);
-		if (err) {
-			free_page((unsigned long)req);
-			return err;
-		}
+	err = request_irq(DET_IRQ, det_interrupt, 0, "determinismo", NULL);
+	if (err) {
+		free_page((unsigned long)req);
+		return err;
 	}
 	err = misc_register(&det_dev);
 	if (err)
@@ -1043,12 +911,7 @@ static int __init det_init(void)
 device:
 	misc_deregister(&det_dev);
 irq:
-	if (serial_doorbell) {
-		outb(0x00, DET_COM2_BASE + 1);
-		free_irq(DET_COM2_IRQ, NULL);
-	} else {
-		free_irq(DET_IRQ, NULL);
-	}
+	free_irq(DET_IRQ, NULL);
 	free_page((unsigned long)req);
 	return err;
 }
@@ -1063,12 +926,7 @@ static void __exit det_exit(void)
 	synchronize_rcu(); /* The scheduler's calls run with preemption off. */
 	unregister_filesystem(&detfs_type);
 	misc_deregister(&det_dev);
-	if (serial_doorbell) {
-		outb(0x00, DET_COM2_BASE + 1);
-		free_irq(DET_COM2_IRQ, NULL);
-	} else {
-		free_irq(DET_IRQ, NULL);
-	}
+	free_irq(DET_IRQ, NULL);
 	free_page((unsigned long)req);
 }
 

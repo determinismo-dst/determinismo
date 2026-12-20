@@ -4338,6 +4338,7 @@ fn run_loop_hvf(vm: *VM) !Outcome {
 
         switch (ex.kind) {
             hvf.exit_psci_off, hvf.exit_psci_reset => return .shutdown,
+            hvf.exit_hung => return .hung,
             hvf.exit_canceled => {
                 vm.stats.exits.getPtr(.intr).* += 1;
                 continue;

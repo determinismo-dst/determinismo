@@ -39,6 +39,7 @@ pub const exit_psci_off: u32 = 4;
 pub const exit_psci_reset: u32 = 5;
 pub const exit_canceled: u32 = 6;
 pub const exit_error: u32 = 7;
+pub const exit_hung: u32 = 8;
 
 pub const gic_state_max = 262144;
 pub const num_sys_regs = 33;

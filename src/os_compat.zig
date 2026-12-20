@@ -371,6 +371,12 @@ pub fn read(fd: fd_t, buf: [*]u8, count: usize) usize {
     return ret(c.read(fd, buf, count));
 }
 
+pub fn getrandom(buf: [*]u8, count: usize, flags: u32) usize {
+    _ = flags;
+    c.arc4random_buf(buf, count);
+    return count;
+}
+
 pub fn write(fd: fd_t, buf: [*]const u8, count: usize) usize {
     return ret(c.write(fd, buf, count));
 }

@@ -5,12 +5,16 @@
 #include <arpa/inet.h>
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #define HVF_RAM_BASE          0x40000000ULL
 #define HVF_GIC_DIST_BASE     0x08000000ULL
@@ -40,6 +44,78 @@
 #define HVF_EXIT_PSCI_RESET 5U
 #define HVF_EXIT_CANCELED   6U
 #define HVF_EXIT_ERROR      7U
+#define HVF_EXIT_HUNG       8U
+
+// Fork-safe zero-overhead spin watchdog: detects un-preemptable guest tight loops
+// (>15s inside a single hv_vcpu_run with zero exits) so workers never hang at 100% CPU.
+static _Atomic uint64_t g_wd_exit_seq = 0;
+static _Atomic int g_wd_in_run = 0;
+static _Atomic int g_wd_fired = 0;
+static _Atomic uint64_t g_wd_vcpu = 0;
+static _Atomic int g_wd_stop = 0;
+static pid_t g_wd_pid = 0;
+static pthread_t g_wd_thread;
+static pthread_mutex_t g_wd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wd_cv = PTHREAD_COND_INITIALIZER;
+
+static void *hvf_wd_main(void *arg) {
+    (void)arg;
+    uint64_t last_seq = atomic_load_explicit(&g_wd_exit_seq, memory_order_relaxed);
+    unsigned stuck_ticks = 0;
+    pthread_mutex_lock(&g_wd_mu);
+    while (!atomic_load_explicit(&g_wd_stop, memory_order_acquire)) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct timespec ts;
+        ts.tv_sec = tv.tv_sec;
+        ts.tv_nsec = (tv.tv_usec * 1000L) + 500000000L; // 500ms tick
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&g_wd_cv, &g_wd_mu, &ts);
+        if (atomic_load_explicit(&g_wd_stop, memory_order_acquire)) break;
+        int in_run = atomic_load_explicit(&g_wd_in_run, memory_order_acquire);
+        uint64_t seq = atomic_load_explicit(&g_wd_exit_seq, memory_order_relaxed);
+        if (in_run && seq == last_seq) {
+            if (++stuck_ticks >= 30) { // 15s with zero exits
+                hv_vcpu_t vcpu = (hv_vcpu_t)atomic_load_explicit(&g_wd_vcpu, memory_order_relaxed);
+                atomic_store_explicit(&g_wd_fired, 1, memory_order_release);
+                hv_vcpus_exit(&vcpu, 1);
+                stuck_ticks = 0;
+            }
+        } else {
+            last_seq = seq;
+            stuck_ticks = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_wd_mu);
+    return NULL;
+}
+
+static void hvf_wd_ensure(void) {
+    pid_t me = getpid();
+    if (g_wd_pid == me) return;
+    // Fresh process (initial or post-fork): re-init sync primitives and spawn thread.
+    pthread_mutex_init(&g_wd_mu, NULL);
+    pthread_cond_init(&g_wd_cv, NULL);
+    atomic_store_explicit(&g_wd_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_wd_in_run, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_wd_fired, 0, memory_order_relaxed);
+    if (pthread_create(&g_wd_thread, NULL, hvf_wd_main, NULL) == 0) {
+        g_wd_pid = me;
+    }
+}
+
+static void hvf_wd_shutdown(void) {
+    if (g_wd_pid != getpid()) return;
+    pthread_mutex_lock(&g_wd_mu);
+    atomic_store_explicit(&g_wd_stop, 1, memory_order_release);
+    pthread_cond_signal(&g_wd_cv);
+    pthread_mutex_unlock(&g_wd_mu);
+    pthread_join(g_wd_thread, NULL);
+    g_wd_pid = 0;
+}
 
 #define HVF_GIC_STATE_MAX 262144U
 
@@ -448,6 +524,7 @@ int hvf_vm_init(void *ram, uint64_t ram_size, HvfVm *out) {
 
 void hvf_vm_deinit(HvfVm *h) {
     if (!h || !h->active) return;
+    hvf_wd_shutdown();
     hv_vcpu_destroy((hv_vcpu_t)h->vcpu);
     hv_vm_unmap(HVF_RAM_BASE, (size_t)h->ram_size);
     hv_vm_destroy();
@@ -555,9 +632,15 @@ int hvf_boot_linux(HvfVm *h,
 int hvf_run(HvfVm *h, HvfExit *out) {
     hv_vcpu_t vcpu = (hv_vcpu_t)h->vcpu;
     hv_vcpu_exit_t *ex = (hv_vcpu_exit_t *)h->exit_info;
+    hvf_wd_ensure();
+    atomic_store_explicit(&g_wd_vcpu, (uint64_t)vcpu, memory_order_relaxed);
 
     while (true) {
+        atomic_store_explicit(&g_wd_fired, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_wd_in_run, 1, memory_order_release);
         hv_return_t r = hv_vcpu_run(vcpu);
+        atomic_store_explicit(&g_wd_in_run, 0, memory_order_release);
+        atomic_fetch_add_explicit(&g_wd_exit_seq, 1, memory_order_relaxed);
         if (r != HV_SUCCESS) {
             memset(out, 0, sizeof(*out));
             out->kind = HVF_EXIT_ERROR;
@@ -571,6 +654,16 @@ int hvf_run(HvfVm *h, HvfExit *out) {
         }
         if (ex->reason == HV_EXIT_REASON_CANCELED) {
             memset(out, 0, sizeof(*out));
+            if (atomic_exchange_explicit(&g_wd_fired, 0, memory_order_acq_rel) != 0) {
+                uint64_t pc = 0, cpsr = 0;
+                hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc);
+                hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cpsr);
+                fprintf(stderr, "[hvf] guest un-preemptable spin (>15s without exit) pc=0x%llx el=%llu\n",
+                        (unsigned long long)pc, (unsigned long long)((cpsr >> 2) & 3ULL));
+                out->kind = HVF_EXIT_HUNG;
+                out->pc = pc;
+                return 0;
+            }
             out->kind = HVF_EXIT_CANCELED;
             return 0;
         }

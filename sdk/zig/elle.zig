@@ -411,10 +411,24 @@ fn service_ensure(context: *sdk.Check) !void {
             .absent, .other => break,
         }
     } else return error.ElleBusy;
-    std.debug.print("elle: starting the service on port {d} ({s})\n", .{ port, dockerfile });
-    try command(context, &.{ "podman", "build", "-q", "-t", image, "-f", dockerfile, "." });
-    _ = std.process.run(context.arena, context.io, .{ .argv = &.{ "podman", "rm", "-f", image } }) catch {};
-    try command(context, &.{ "podman", "run", "-d", "--name", image, "--network", "host", image });
+    if (@import("builtin").os.tag == .macos) {
+        std.debug.print("elle: starting native JVM service on port {d} (checkers/elle)\n", .{port});
+        try command(context, &.{
+            "/bin/sh",
+            "-c",
+            "set -e; export PATH=\"$HOME/.sdkman/candidates/java/current/bin:/opt/homebrew/opt/openjdk/bin:/opt/homebrew/bin:$PATH\"; " ++
+                "cd checkers/elle; mkdir -p classes; " ++
+                "if [ ! -f classes/elle_service.class ] || [ ! -f classpath ]; then " ++
+                "clojure -P >/dev/null; clojure -Spath > classpath; " ++
+                "java -cp \"$(cat classpath)\" clojure.main -e \"(compile 'elle-service)\" >/dev/null; fi; " ++
+                "nohup java -XX:ActiveProcessorCount=16 -Xmx4g -cp \"$(cat classpath)\" elle_service >/tmp/determinismo-elle.log 2>&1 </dev/null &",
+        });
+    } else {
+        std.debug.print("elle: starting the service on port {d} ({s})\n", .{ port, dockerfile });
+        try command(context, &.{ "podman", "build", "-q", "-t", image, "-f", dockerfile, "." });
+        _ = std.process.run(context.arena, context.io, .{ .argv = &.{ "podman", "rm", "-f", image } }) catch {};
+        try command(context, &.{ "podman", "run", "-d", "--name", image, "--network", "host", image });
+    }
     for (0..120) |_| {
         if (service_state() == .current) return;
         const pause: linux.timespec = .{ .sec = 1, .nsec = 0 };

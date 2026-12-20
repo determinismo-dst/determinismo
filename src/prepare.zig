@@ -10,7 +10,8 @@
 //!
 //! Host tools: podman (for `image` sources) and mkfs.erofs (erofs-utils 1.7 or later).
 const std = @import("std");
-const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
+const builtin = @import("builtin");
+const linux = if (builtin.os.tag == .linux) std.os.linux else @import("os_compat");
 const assert = std.debug.assert;
 const schema = @import("determinismo").schema;
 const compose = @import("compose.zig");
@@ -580,6 +581,17 @@ const ImageInspect = struct {
     Config: ImageConfig = .{},
 };
 
+fn container_tool() []const u8 {
+    if (std.c.getenv("DETERMINISMO_CONTAINER_TOOL")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return s;
+    }
+    return "podman";
+}
+
+const guest_arch = if (builtin.os.tag == .macos) "arm64" else "amd64";
+const guest_platform = if (builtin.os.tag == .macos) "linux/arm64" else "linux/amd64";
+
 fn image_disk(
     context: Context,
     reference: []const u8,
@@ -587,20 +599,26 @@ fn image_disk(
     digest: *[]const u8,
     created: *u64,
 ) ![]const u8 {
-    if (!try tool_succeeds(context, &.{ "podman", "image", "exists", reference })) {
+    const ct = container_tool();
+    if (!try tool_succeeds(context, &.{ ct, "image", "inspect", reference })) {
         std.debug.print("[determinismo] pulling {s}\n", .{reference});
-        _ = try tool(context, &.{ "podman", "pull", "--quiet", reference });
+        if (builtin.os.tag == .macos) {
+            _ = try tool(context, &.{ ct, "pull", "--platform", guest_platform, "--quiet", reference });
+        } else {
+            _ = try tool(context, &.{ ct, "pull", "--quiet", reference });
+        }
     }
-    const inspect_json = try tool(context, &.{ "podman", "image", "inspect", reference });
+    const inspect_json = try tool(context, &.{ ct, "image", "inspect", reference });
     const inspect = try schema.parse([]const ImageInspect, context.arena, inspect_json);
     if (inspect.len != 1) return error.ImageInspect;
-    // The guest is x86-64 Linux (Antithesis's "Software images match expected platform"): an
-    // image built for another fails as its node starts (exec format error), in every timeline.
+    // The guest matches the host's hypervisor architecture (linux/arm64 on Apple Silicon HVF,
+    // linux/amd64 on x86-64 KVM): an image built for another fails as its node starts (exec
+    // format error), in every timeline.
     const architecture = inspect[0].Architecture;
     const os = inspect[0].Os;
-    if ((architecture.len > 0 and !std.mem.eql(u8, architecture, "amd64")) or (os.len > 0 and !std.mem.eql(u8, os, "linux"))) {
-        std.debug.print("[determinismo] {s} is built for {s}/{s}: the guest runs linux/amd64 " ++
-            "(build or pull it for that platform: --platform linux/amd64)\n", .{ reference, os, architecture });
+    if ((architecture.len > 0 and !std.mem.eql(u8, architecture, guest_arch)) or (os.len > 0 and !std.mem.eql(u8, os, "linux"))) {
+        std.debug.print("[determinismo] {s} is built for {s}/{s}: the guest runs {s} " ++
+            "(build or pull it for that platform: --platform {s})\n", .{ reference, os, architecture, guest_platform, guest_platform });
         return error.ImagePlatform;
     }
     config.* = inspect[0].Config;
@@ -630,11 +648,11 @@ fn image_disk(
     }
     std.debug.print("[determinismo] flattening {s} into {s}\n", .{ reference, disk });
     const container = std.mem.trim(u8, try tool(context, &.{
-        "podman", "create", "--quiet", reference,
+        ct, "create", "--quiet", reference,
     }), " \n");
-    defer _ = tool(context, &.{ "podman", "rm", "--force", container }) catch {};
+    defer _ = tool(context, &.{ ct, "rm", "--force", container }) catch {};
     const tar = try own_path(context, disk, "tar");
-    _ = try tool(context, &.{ "podman", "export", "--output", tar, container });
+    _ = try tool(context, &.{ ct, "export", "--output", tar, container });
     defer std.Io.Dir.cwd().deleteFile(context.io, tar) catch {};
     // Its test templates' files (written before the disk: a disk implies them).
     const listing = try tool(context, &.{ "tar", "-tvf", tar });
@@ -715,16 +733,23 @@ fn describe(context: Context, options: Options) !schema.Description {
         return .{ .profiles = profiles, .scenarios = &.{} };
     }
     const program = options.program orelse return error.NoProgram;
+    // On macOS the guest /program is an ARM64 Linux ELF, while a sibling `<program>.macos`
+    // Mach-O binary (when present) runs `--describe` and host checks natively.
+    const describe_program = if (builtin.os.tag == .macos) blk: {
+        const macos_program = try std.fmt.allocPrint(context.arena, "{s}.macos", .{program});
+        if (exists(context, macos_program)) break :blk macos_program;
+        break :blk program;
+    } else program;
     var environment = try program_environment(context.arena);
     const result = std.process.run(context.arena, context.io, .{
-        .argv = &.{ program, "--describe" },
+        .argv = &.{ describe_program, "--describe" },
         .environ_map = &environment,
     }) catch |err| {
-        std.debug.print("[determinismo] cannot run {s}: {s}\n", .{ program, @errorName(err) });
+        std.debug.print("[determinismo] cannot run {s}: {s}\n", .{ describe_program, @errorName(err) });
         return err;
     };
     if (!result.term.success()) {
-        std.debug.print("[determinismo] {s} failed:\n{s}\n", .{ program, result.stderr });
+        std.debug.print("[determinismo] {s} failed:\n{s}\n", .{ describe_program, result.stderr });
         return error.ToolFailed;
     }
     return schema.parse(schema.Description, context.arena, result.stdout);
@@ -893,7 +918,7 @@ fn kubernetes_context(
         for (images, 0..) |image, index| {
             const archive = try path_join(context, &.{ folder, try std.fmt.allocPrint(arena, "{d}.tar", .{index}) });
             const target = try std.fmt.allocPrint(arena, "oci-archive:{s}:{s}", .{ archive, image });
-            _ = try tool(context, &.{ "podman", "push", "--quiet", "--compression-format", "zstd", "--force-compression", image, target });
+            _ = try tool(context, &.{ container_tool(), "push", "--quiet", "--compression-format", "zstd", "--force-compression", image, target });
         }
     }
     const text = try kubernetes.dockerfile(arena, images.len > 0, seen.count() > 0);
@@ -922,11 +947,16 @@ fn string_before(_: void, a: []const u8, b: []const u8) bool {
 
 /// An image's ID, pulled first when it is not on the host.
 fn image_id(context: Context, reference: []const u8) ![]const u8 {
-    if (!try tool_succeeds(context, &.{ "podman", "image", "exists", reference })) {
+    const ct = container_tool();
+    if (!try tool_succeeds(context, &.{ ct, "image", "inspect", reference })) {
         std.debug.print("[determinismo] pulling {s}\n", .{reference});
-        _ = try tool(context, &.{ "podman", "pull", "--quiet", reference });
+        if (builtin.os.tag == .macos) {
+            _ = try tool(context, &.{ ct, "pull", "--platform", guest_platform, "--quiet", reference });
+        } else {
+            _ = try tool(context, &.{ ct, "pull", "--quiet", reference });
+        }
     }
-    const inspect_json = try tool(context, &.{ "podman", "image", "inspect", reference });
+    const inspect_json = try tool(context, &.{ ct, "image", "inspect", reference });
     const inspect = try schema.parse([]const ImageInspect, context.arena, inspect_json);
     if (inspect.len != 1) return error.ImageInspect;
     return inspect[0].Id;
@@ -938,10 +968,11 @@ fn image_templates(context: Context, reference: []const u8, id: []const u8) ![]c
     const disk = try path_join(context, &.{ context.cache, "images", try std.fmt.allocPrint(context.arena, "{s}.erofs", .{id}) });
     const templates = try std.fmt.allocPrint(context.arena, "{s}.templates", .{disk});
     if (!exists(context, templates)) {
-        const container = std.mem.trim(u8, try tool(context, &.{ "podman", "create", "--quiet", reference }), " \n");
-        defer _ = tool(context, &.{ "podman", "rm", "--force", container }) catch {};
+        const ct = container_tool();
+        const container = std.mem.trim(u8, try tool(context, &.{ ct, "create", "--quiet", reference }), " \n");
+        defer _ = tool(context, &.{ ct, "rm", "--force", container }) catch {};
         const tar = try std.fmt.allocPrint(context.arena, "{s}.listing.tar", .{disk});
-        _ = try tool(context, &.{ "podman", "export", "--output", tar, container });
+        _ = try tool(context, &.{ ct, "export", "--output", tar, container });
         defer std.Io.Dir.cwd().deleteFile(context.io, tar) catch {};
         const listing = try tool(context, &.{ "tar", "-tvf", tar });
         try std.Io.Dir.cwd().writeFile(context.io, .{ .sub_path = templates, .data = try templates_of(context, tar, listing, disk) });
@@ -1311,7 +1342,7 @@ fn agent_jar(context: Context) ?[]const u8 {
 /// An image's label as `podman image inspect --format` prints it ("" when podman fails).
 fn image_label(context: Context, reference: []const u8, name: []const u8) []const u8 {
     const format = std.fmt.allocPrint(context.arena, "{{{{index .Config.Labels \"{s}\"}}}}", .{name}) catch return "";
-    return tool(context, &.{ "podman", "image", "inspect", "--format", format, reference }) catch "";
+    return tool(context, &.{ container_tool(), "image", "inspect", "--format", format, reference }) catch "";
 }
 
 test "an image's JVM caches are made again with the agent's module, keyed by the agent" {
@@ -1343,7 +1374,8 @@ fn image_build(context: Context, build: schema.Build) ![]const u8 {
     const dockerfile = try path_join(context, &.{ build.context, build.dockerfile });
     std.debug.print("[determinismo] building {s}\n", .{dockerfile});
     var command: std.ArrayList([]const u8) = .empty;
-    try command.appendSlice(context.arena, &.{ "podman", "build", "--quiet", "--file", dockerfile });
+    try command.appendSlice(context.arena, &.{ container_tool(), "build", "--quiet", "--file", dockerfile });
+    if (builtin.os.tag == .macos) try command.appendSlice(context.arena, &.{ "--platform", guest_platform });
     // On this process's CPUs (a run's: the hunt's), not wherever the user's podman scope lands.
     if (try cpus.podman_cpuset(context.arena)) |cpuset| try command.appendSlice(context.arena, &.{ "--cpuset-cpus", cpuset });
     const sdk = try std.fmt.allocPrint(context.arena, "determinismo-sdk={s}", .{try sdk_context(context)});

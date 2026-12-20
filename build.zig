@@ -58,9 +58,10 @@ pub fn build(b: *std.Build) void {
         b.pathJoin(&.{ b.graph.environ_map.get("HOME") orelse "/", "opt", "duckdb" });
     // The commit determinismo is built from ("-dirty" with uncommitted changes), in each run's
     // request: runs compared per build (infra/host/finds.py).
+    const commit = b.option([]const u8, "commit", "The build's commit " ++
+        "(default: the repository's, \"unknown\" without git)") orelse commit_of(b);
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "commit", b.option([]const u8, "commit", "The build's commit " ++
-        "(default: the repository's, \"unknown\" without git)") orelse commit_of(b));
+    build_options.addOption([]const u8, "commit", commit);
     // What a run pins (PLAN: a run pins its core, not its whole explorer): the core's files and the
     // protocol it shares with the SDK (sdk/zig/protocol.zig, its only import), by their content
     // (uncommitted changes and new files included), with the compiler, the optimize mode and the target. A resume, a replay
@@ -167,18 +168,182 @@ pub fn build(b: *std.Build) void {
 
     phases.install(b, phases.determinismo, exe);
 
-    // Native host QEMU TCG `-icount` deterministic runner (macOS / Apple Silicon / non-KVM hosts).
-    const macos_exe = b.addExecutable(.{
-        .name = "determinismo-macos",
+    // ARM64 Linux guest runtime (det-init .. det-sinks, libvoidstar.so, libdeterminismo.so)
+    // for Apple Silicon Hypervisor.framework guests: installed into zig-out/guest-arm64/ so
+    // it never collides with x86-64 guest binaries in zig-out/bin/.
+    const arm64_linux = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const arm64_os_compat = b.addModule("os_compat_arm64", .{
+        .root_source_file = b.path("src/os_compat.zig"),
+        .target = arm64_linux,
+        .optimize = optimize,
+    });
+    const arm64_tcp = b.addModule("tcp_arm64", .{
+        .root_source_file = b.path("sdk/zig/tcp.zig"),
+        .target = arm64_linux,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "os_compat", .module = arm64_os_compat }},
+    });
+    const arm64_protocol = b.addModule("protocol_arm64", .{
+        .root_source_file = b.path("sdk/zig/protocol.zig"),
+        .target = arm64_linux,
+        .optimize = optimize,
+    });
+    const arm64_sdk = b.addModule("determinismo_arm64", .{
+        .root_source_file = b.path("sdk/zig/determinismo.zig"),
+        .target = arm64_linux,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "tcp", .module = arm64_tcp },
+            .{ .name = "protocol", .module = arm64_protocol },
+            .{ .name = "os_compat", .module = arm64_os_compat },
+        },
+    });
+    const guest_arm64 = b.step("guest-arm64", "ARM64 Linux guest runtime (det-init .. det-sinks, libvoidstar.so, libdeterminismo.so)");
+    const arm64_runtime_programs = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "det-init", .path = "guest/runtime/init.zig" },
+        .{ .name = "det-nodes", .path = "guest/runtime/nodes_main.zig" },
+        .{ .name = "det-composer", .path = "guest/runtime/composer.zig" },
+        .{ .name = "det-faults", .path = "guest/runtime/faults.zig" },
+        .{ .name = "det-agent", .path = "guest/runtime/agent.zig" },
+        .{ .name = "det-stop-faults", .path = "guest/runtime/stop_faults.zig" },
+        .{ .name = "det-nrepl-relay", .path = "guest/runtime/nrepl_relay.zig" },
+        .{ .name = "det-assert", .path = "guest/runtime/assert_main.zig" },
+        .{ .name = "det-sdk", .path = "guest/runtime/sdk_main.zig" },
+        .{ .name = "det-egress", .path = "guest/runtime/egress.zig" },
+        .{ .name = "det-ingress", .path = "guest/runtime/ingress.zig" },
+        .{ .name = "det-runner", .path = "guest/runtime/runner.zig" },
+        .{ .name = "det-profile", .path = "guest/runtime/profile.zig" },
+        .{ .name = "det-core", .path = "guest/runtime/cores.zig" },
+        .{ .name = "det-podlogs", .path = "guest/runtime/podlogs.zig" },
+        .{ .name = "det-kubespec", .path = "guest/runtime/kubespec.zig" },
+        .{ .name = "det-sinks", .path = "guest/runtime/sinks.zig" },
+    };
+    for (arm64_runtime_programs) |program| {
+        const arm64_exe = b.addExecutable(.{
+            .name = program.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(program.path),
+                .target = arm64_linux,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "determinismo", .module = arm64_sdk }},
+            }),
+        });
+        const installed = b.addInstallArtifact(arm64_exe, .{ .dest_dir = .{ .override = .{ .custom = "guest-arm64" } } });
+        guest_arm64.dependOn(&installed.step);
+    }
+    const arm64_voidstar = b.addLibrary(.{
+        .name = "voidstar",
+        .linkage = .dynamic,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/macos_tcg.zig"),
-            .target = b.graph.host,
+            .root_source_file = b.path("guest/runtime/voidstar.zig"),
+            .target = arm64_linux,
             .optimize = optimize,
-            .link_libc = true,
+            .pic = true,
+            .strip = true,
         }),
     });
-    const macos_step = b.step("macos", "Build the native host QEMU TCG -icount deterministic runner (determinismo-macos)");
-    macos_step.dependOn(&b.addInstallArtifact(macos_exe, .{}).step);
+    guest_arm64.dependOn(&b.addInstallArtifact(arm64_voidstar, .{ .dest_dir = .{ .override = .{ .custom = "guest-arm64" } } }).step);
+    const arm64_library = b.addLibrary(.{
+        .name = "determinismo",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sdk/zig/ffi.zig"),
+            .target = arm64_linux,
+            .optimize = optimize,
+            .pic = true,
+            .strip = true,
+            .sanitize_c = .off,
+            .imports = &.{ .{ .name = "tcp", .module = arm64_tcp }, .{ .name = "protocol", .module = arm64_protocol } },
+        }),
+    });
+    guest_arm64.dependOn(&b.addInstallArtifact(arm64_library, .{ .dest_dir = .{ .override = .{ .custom = "guest-arm64" } } }).step);
+
+    // Turnkey Apple Silicon macOS build: native determinismo (Hypervisor.framework + DuckDB +
+    // zstd + WAMR), ad-hoc codesigned with hvf/vmm/hvf.entitlements, plus the ARM64 guest runtime.
+    const macos_step = b.step("macos", "Build signed native macOS determinismo (Hypervisor.framework) and ARM64 guest runtime");
+    macos_step.dependOn(guest_arm64);
+    if (b.graph.host.result.os.tag == .macos) {
+        const macos_bin = if (is_macos) exe else blk: {
+            const host_target = b.graph.host;
+            const mac_os_compat = b.addModule("os_compat_macos", .{
+                .root_source_file = b.path("src/os_compat.zig"),
+                .target = host_target,
+                .optimize = optimize,
+            });
+            const mac_tcp = b.addModule("tcp_macos", .{
+                .root_source_file = b.path("sdk/zig/tcp.zig"),
+                .target = host_target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "os_compat", .module = mac_os_compat }},
+            });
+            const mac_protocol = b.addModule("protocol_macos", .{
+                .root_source_file = b.path("sdk/zig/protocol.zig"),
+                .target = host_target,
+                .optimize = optimize,
+            });
+            const mac_sdk = b.addModule("determinismo_macos", .{
+                .root_source_file = b.path("sdk/zig/determinismo.zig"),
+                .target = host_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "tcp", .module = mac_tcp },
+                    .{ .name = "protocol", .module = mac_protocol },
+                    .{ .name = "os_compat", .module = mac_os_compat },
+                },
+            });
+            const mac_core = b.addModule("core_macos", .{
+                .root_source_file = b.path("src/core/core.zig"),
+                .target = host_target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "protocol", .module = mac_protocol },
+                    .{ .name = "os_compat", .module = mac_os_compat },
+                },
+            });
+            const mac_build_options = b.addOptions();
+            mac_build_options.addOption([]const u8, "commit", commit);
+            mac_build_options.addOption([]const u8, "core_id", core_id_of(b, host_target, optimize));
+            const mac_exe = b.addExecutable(.{
+                .name = "determinismo",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/main.zig"),
+                    .target = host_target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "determinismo", .module = mac_sdk },
+                        .{ .name = "build_options", .module = mac_build_options.createModule() },
+                        .{ .name = "core", .module = mac_core },
+                        .{ .name = "os_compat", .module = mac_os_compat },
+                        .{ .name = "sdk_tar", .module = sdk_tar_module },
+                        .{ .name = "regex", .module = regex_module },
+                    },
+                }),
+            });
+            duckdb_link(b, mac_exe.root_module, duckdb, true);
+            zstd_link(b, mac_exe.root_module);
+            wamr_link(b, mac_exe.root_module, true);
+            const sdk_path = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \t\r\n");
+            mac_exe.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "System/Library/Frameworks" }) });
+            mac_exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/include" }) });
+            mac_exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/lib" }) });
+            mac_exe.root_module.linkFramework("Hypervisor", .{});
+            mac_exe.root_module.addCSourceFile(.{
+                .file = b.path("src/core/hvf_c.c"),
+                .flags = &.{ "-O2", "-Wall" },
+            });
+            break :blk mac_exe;
+        };
+        const sign = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            "cp \"$1\" \"$2\" && chmod 755 \"$2\" && codesign --remove-signature \"$2\" 2>/dev/null; codesign --force --sign - --entitlements \"$3\" \"$2\"",
+            "codesign-hvf",
+        });
+        sign.addFileArg(macos_bin.getEmittedBin());
+        const signed = sign.addOutputFileArg("determinismo");
+        sign.addFileArg(b.path("hvf/vmm/hvf.entitlements"));
+        macos_step.dependOn(&b.addInstallBinFile(signed, "determinismo").step);
+    }
 
     // A small Redis client, shared by the examples and the plain workload.
     const resp = b.addModule("resp", .{

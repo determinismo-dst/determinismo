@@ -1747,6 +1747,7 @@ const sites = struct {
     /// This program's headers in memory (the kernel's auxiliary vector), or none.
     fn headers_of_own() []const std.elf.ElfN.Phdr {
         @disableInstrumentation();
+        if (builtin.os.tag != .linux) return &.{};
         const getauxval = if (builtin.link_libc) std.c.getauxval else linux.getauxval;
         if (getauxval(std.elf.AT.PHENT) != @sizeOf(std.elf.ElfN.Phdr)) return &.{};
         const at = getauxval(std.elf.AT.PHDR);
