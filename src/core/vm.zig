@@ -4401,6 +4401,7 @@ fn run_loop_hvf(vm: *VM) !Outcome {
                             vm.hvf_branches += ex.x1;
                             vm.hvf_vtime_ns += ex.x1 * vm.hvf_ns_per_branch;
                         } else {
+                            vm.hvf_branches += @max(1, 100 / vm.hvf_ns_per_branch);
                             vm.hvf_vtime_ns += 100;
                         }
                         try vm.hvfCheckTimerAndCheckpoints();

@@ -395,6 +395,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "clojure-bank-test", .path = "examples/clojure-bank/clojure_bank_test.zig" },
         .{ .name = "k3s-test", .path = "examples/k3s/k3s_test.zig" },
         .{ .name = "raft-test", .path = "examples/raft/raft_test.zig" },
+        .{ .name = "slatedb-test", .path = "examples/slatedb/slatedb_test.zig" },
         .{ .name = "etcd-raft-joint-test", .path = "examples/etcd-raft-joint/etcd_raft_joint_test.zig" },
         .{ .name = "race-test", .path = "examples/race/race_test.zig" },
         .{ .name = "nrepl-test", .path = "examples/nrepl/nrepl_test.zig" },
