@@ -3399,13 +3399,17 @@ test "a run's strategy in a tree takes its run's tapes" {
     var run: Arguments = .{ .command = .explore, .strategy_command = "tcp://127.0.0.1:9110", .branching = .tree, .branching_given = true };
     try branching_resolve(&run, false);
     try std.testing.expectEqual(.tree, run.branching);
+    // Even without --branching tree, a strategy run defaults to tree branching (its tapes live in the run).
+    var run_default: Arguments = .{ .command = .explore, .strategy_command = "tcp://127.0.0.1:9110" };
+    try branching_resolve(&run_default, false);
+    try std.testing.expectEqual(.tree, run_default.branching);
     // Not a run (one branch replayed): its tapes must be named.
     var replay: Arguments = .{ .command = .explore, .strategy_command = "x", .branching = .tree, .branching_given = true, .branch_only = 3 };
     try std.testing.expectError(error.Usage, branching_resolve(&replay, false));
 }
 
-/// Tree branching unless something else plans the branches (a strategy, a tape, a fork, one
-/// branch, shards, a moment): then flat; asked for a tree, an error.
+/// Tree branching unless something else fixes the branches (a tape, a fork, one branch, shards,
+/// a moment, or a strategy without a run/tape directory): then flat; asked for a tree, an error.
 fn branching_resolve(arguments: *Arguments, at_moment: bool) !void {
     if (arguments.changed != null and arguments.branching != .tree) return changed_needs_tree();
     if (arguments.changed_repository != null and arguments.changed == null) {
@@ -3414,16 +3418,15 @@ fn branching_resolve(arguments: *Arguments, at_moment: bool) !void {
         return error.Usage;
     }
     if (arguments.branching != .tree) return;
-    // A strategy in a tree (asked for): its parents are replayed with their tapes. A run's are in
-    // its directory (run_register, after this: serve's strategy runs were refused, run 1340).
-    if (arguments.branching_given and arguments.strategy_command != null) {
-        if (arguments.tape_directory == null and !exploration_is_run(arguments)) {
-            say("[determinismo] a strategy in a tree needs --tape-dir: nodes " ++
-                "replay their parents' decisions from their tapes\n", .{});
-            return error.Usage;
-        }
+    // A strategy in a tree: its parents are replayed with their tapes. A run's are in its
+    // directory (run_register, after this: serve's strategy runs were refused, run 1340).
+    const has_tapes = arguments.tape_directory != null or exploration_is_run(arguments);
+    if (arguments.branching_given and arguments.strategy_command != null and !has_tapes) {
+        say("[determinismo] a strategy in a tree needs --tape-dir: nodes " ++
+            "replay their parents' decisions from their tapes\n", .{});
+        return error.Usage;
     }
-    const strategy_planned = arguments.strategy_command != null and !arguments.branching_given;
+    const strategy_planned = arguments.strategy_command != null and !arguments.branching_given and !has_tapes;
     const planned = strategy_planned or arguments.branch_only != null or
         arguments.tape_path != null or arguments.from_branch != null or
         arguments.from_snapshot != null or arguments.shard_count > 1 or at_moment;
