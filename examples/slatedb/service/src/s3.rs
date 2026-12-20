@@ -429,7 +429,41 @@ async fn handle(
 
     match method {
         Method::PUT => {
-            let body = req.into_body().collect().await?.to_bytes();
+            let copy_source = headers
+                .get("x-amz-copy-source")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string());
+            let body = if let Some(ref src_hdr) = copy_source {
+                let decoded = percent_decode(src_hdr);
+                let (_src_bucket, src_key) = split_bucket_key(&decoded);
+                let src_path = {
+                    let st = state.lock().unwrap();
+                    if !st.objects.contains_key(src_key) {
+                        return Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("Content-Type", "application/xml")
+                            .body(Full::new(Bytes::from(
+                                r#"<Error><Code>NoSuchKey</Code></Error>"#,
+                            )))
+                            .unwrap());
+                    }
+                    st.key_path(src_key)
+                };
+                match src_path.and_then(|p| fs::read(p).ok()) {
+                    Some(data) => Bytes::from(data),
+                    None => {
+                        return Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("Content-Type", "application/xml")
+                            .body(Full::new(Bytes::from(
+                                r#"<Error><Code>NoSuchKey</Code></Error>"#,
+                            )))
+                            .unwrap());
+                    }
+                }
+            } else {
+                req.into_body().collect().await?.to_bytes()
+            };
             let if_none_match = headers
                 .get("if-none-match")
                 .and_then(|v| v.to_str().ok())
@@ -464,6 +498,19 @@ async fn handle(
                 }
             }
             match st.write_durable(&key, &body) {
+                Ok(meta) if copy_source.is_some() => {
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"{}"</ETag><LastModified>{}</LastModified></CopyObjectResult>"#,
+                        meta.etag,
+                        meta.mtime.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+                    );
+                    Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header("Content-Type", "application/xml")
+                        .header("ETag", format!("\"{}\"", meta.etag))
+                        .body(Full::new(Bytes::from(xml)))
+                        .unwrap())
+                }
                 Ok(meta) => Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header("ETag", format!("\"{}\"", meta.etag))
