@@ -586,7 +586,68 @@ fn container_tool() []const u8 {
         const s = std.mem.span(v);
         if (s.len > 0) return s;
     }
+    if (builtin.os.tag == .macos) {
+        const candidates = [_][:0]const u8{
+            "/opt/homebrew/bin/podman",
+            "/usr/local/bin/podman",
+            "/opt/homebrew/bin/docker",
+            "/usr/local/bin/docker",
+            "/Applications/Docker.app/Contents/Resources/bin/docker",
+            "/opt/homebrew/bin/nerdctl",
+            "/usr/local/bin/nerdctl",
+        };
+        for (candidates) |path| {
+            if (std.c.access(path.ptr, 1) == 0) {
+                return std.fs.path.basename(path);
+            }
+        }
+    }
     return "podman";
+}
+
+fn is_podman(ct: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(ct), "podman");
+}
+
+fn image_id_hex(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \n");
+    return if (std.mem.startsWith(u8, trimmed, "sha256:")) trimmed["sha256:".len..] else trimmed;
+}
+
+fn container_create(context: Context, ct: []const u8, reference: []const u8) ![]const u8 {
+    const out = if (is_podman(ct))
+        try tool(context, &.{ ct, "create", "--quiet", reference })
+    else
+        try tool(context, &.{ ct, "create", reference });
+    return std.mem.trim(u8, out, " \n");
+}
+
+/// Extracts the archive member path from one line of `tar -tvf`, handling both GNU tar
+/// (`-rwxr-xr-x owner/group 12345 2026-01-01 00:00 path`) and macOS bsdtar
+/// (`-rwxr-xr-x  0 root root 12345 Jan  1 00:00 path`).
+fn tar_member_name(line: []const u8) ?[]const u8 {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    _ = fields.next() orelse return null; // mode
+    const second = fields.next() orelse return null; // GNU: owner/group, BSD: nlinks
+    const remaining: usize = if (std.mem.indexOfScalar(u8, second, '/') != null) 3 else 6;
+    for (0..remaining) |_| _ = fields.next() orelse return null;
+    const rest = std.mem.trimStart(u8, fields.rest(), " ");
+    return if (rest.len > 0) rest else null;
+}
+
+test "tar_member_name parses GNU and BSD tar -tvf output" {
+    try std.testing.expectEqualStrings(
+        "symbols/slatedb-node",
+        tar_member_name("-rwxr-xr-x root/root 123456 2026-01-01 00:00 symbols/slatedb-node").?,
+    );
+    try std.testing.expectEqualStrings(
+        "symbols/slatedb-node",
+        tar_member_name("-rwxr-xr-x  0 root   root   123456 Jan  1 00:00 symbols/slatedb-node").?,
+    );
+    try std.testing.expectEqualStrings(
+        "opt/antithesis/test/v1/t/anytime_foo -> /bin/foo",
+        tar_member_name("lrwxrwxrwx  0 0      0           0 Jan  1  2026 opt/antithesis/test/v1/t/anytime_foo -> /bin/foo").?,
+    );
 }
 
 const guest_arch = if (builtin.os.tag == .macos) "arm64" else "amd64";
@@ -622,9 +683,9 @@ fn image_disk(
         return error.ImagePlatform;
     }
     config.* = inspect[0].Config;
-    digest.* = try std.fmt.allocPrint(context.arena, "sha256:{s}", .{inspect[0].Id});
+    const id = image_id_hex(inspect[0].Id);
+    digest.* = try std.fmt.allocPrint(context.arena, "sha256:{s}", .{id});
     created.* = if (inspect[0].Created.len >= 10) date_seconds(inspect[0].Created[0..10]) orelse 0 else 0;
-    const id = inspect[0].Id;
     const disk = try path_join(context, &.{ context.cache, "images", try std.fmt.allocPrint(
         context.arena,
         "{s}.erofs",
@@ -647,9 +708,7 @@ fn image_disk(
         }
     }
     std.debug.print("[determinismo] flattening {s} into {s}\n", .{ reference, disk });
-    const container = std.mem.trim(u8, try tool(context, &.{
-        ct, "create", "--quiet", reference,
-    }), " \n");
+    const container = try container_create(context, ct, reference);
     defer _ = tool(context, &.{ ct, "rm", "--force", container }) catch {};
     const tar = try own_path(context, disk, "tar");
     _ = try tool(context, &.{ ct, "export", "--output", tar, container });
@@ -678,9 +737,7 @@ fn symbol_lines(context: Context, tar: []const u8, listing: []const u8, disk: []
     var rows = std.mem.tokenizeScalar(u8, listing, '\n');
     while (rows.next()) |row| {
         if (row.len < 10 or row[0] != '-') continue; // Regular files.
-        var fields = std.mem.tokenizeScalar(u8, row, ' ');
-        for (0..5) |_| _ = fields.next();
-        const member = fields.rest();
+        const member = tar_member_name(row) orelse continue;
         const path = std.mem.trimStart(u8, member, "./");
         if (!std.mem.startsWith(u8, path, "symbols/")) continue;
         if (std.mem.startsWith(u8, path, source_lines.tables_directory ++ "/")) continue;
@@ -959,7 +1016,7 @@ fn image_id(context: Context, reference: []const u8) ![]const u8 {
     const inspect_json = try tool(context, &.{ ct, "image", "inspect", reference });
     const inspect = try schema.parse([]const ImageInspect, context.arena, inspect_json);
     if (inspect.len != 1) return error.ImageInspect;
-    return inspect[0].Id;
+    return image_id_hex(inspect[0].Id);
 }
 
 /// An image's test templates' files, listed once (`<cache>/images/<id>.erofs.templates`, beside
@@ -969,7 +1026,7 @@ fn image_templates(context: Context, reference: []const u8, id: []const u8) ![]c
     const templates = try std.fmt.allocPrint(context.arena, "{s}.templates", .{disk});
     if (!exists(context, templates)) {
         const ct = container_tool();
-        const container = std.mem.trim(u8, try tool(context, &.{ ct, "create", "--quiet", reference }), " \n");
+        const container = try container_create(context, ct, reference);
         defer _ = tool(context, &.{ ct, "rm", "--force", container }) catch {};
         const tar = try std.fmt.allocPrint(context.arena, "{s}.listing.tar", .{disk});
         _ = try tool(context, &.{ ct, "export", "--output", tar, container });
@@ -1001,12 +1058,8 @@ fn templates_of(context: Context, tar: []const u8, listing: []const u8, disk: []
     var members: std.ArrayList(Member) = .empty;
     var lines = std.mem.tokenizeScalar(u8, listing, '\n');
     while (lines.next()) |line| {
-        // "-rwxr-xr-x owner/group size date time path": the path is the sixth field on (a
-        // link's followed by " -> " and its target).
         if (line.len < 10 or (line[0] != '-' and line[0] != 'l')) continue;
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        for (0..5) |_| _ = fields.next();
-        var name = fields.rest();
+        var name = tar_member_name(line) orelse continue;
         if (line[0] == 'l') name = name[0 .. std.mem.indexOf(u8, name, " -> ") orelse name.len];
         const path = std.mem.trimStart(u8, name, "./");
         if (!compose.template_member(path)) continue;

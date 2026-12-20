@@ -92,7 +92,12 @@ pub fn build(b: *std.Build) void {
         .name = "libvoidstar",
         .root_module = b.createModule(.{
             .root_source_file = b.path("guest/runtime/voidstar.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .none, .cpu_model = .baseline }),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = if (target.result.os.tag == .macos) .aarch64 else .x86_64,
+                .os_tag = .linux,
+                .abi = .none,
+                .cpu_model = .baseline,
+            }),
             .optimize = .ReleaseSafe,
             .pic = true,
             .strip = true,
@@ -260,37 +265,44 @@ pub fn build(b: *std.Build) void {
 
     // Turnkey Apple Silicon macOS build: native determinismo (Hypervisor.framework + DuckDB +
     // zstd + WAMR), ad-hoc codesigned with hvf/vmm/hvf.entitlements, plus the ARM64 guest runtime.
+    const host_is_macos = b.graph.host.result.os.tag == .macos;
+    const mac_sdk_module_opt: ?*std.Build.Module = if (host_is_macos) blk_mac_sdk: {
+        const host_target = b.graph.host;
+        const mac_os_compat = b.addModule("os_compat_macos", .{
+            .root_source_file = b.path("src/os_compat.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        });
+        const mac_tcp = b.addModule("tcp_macos", .{
+            .root_source_file = b.path("sdk/zig/tcp.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "os_compat", .module = mac_os_compat }},
+        });
+        const mac_protocol = b.addModule("protocol_macos", .{
+            .root_source_file = b.path("sdk/zig/protocol.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        });
+        break :blk_mac_sdk b.addModule("determinismo_macos", .{
+            .root_source_file = b.path("sdk/zig/determinismo.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tcp", .module = mac_tcp },
+                .{ .name = "protocol", .module = mac_protocol },
+                .{ .name = "os_compat", .module = mac_os_compat },
+            },
+        });
+    } else null;
     const macos_step = b.step("macos", "Build signed native macOS determinismo (Hypervisor.framework) and ARM64 guest runtime");
     macos_step.dependOn(guest_arm64);
-    if (b.graph.host.result.os.tag == .macos) {
+    if (host_is_macos) {
         const macos_bin = if (is_macos) exe else blk: {
             const host_target = b.graph.host;
-            const mac_os_compat = b.addModule("os_compat_macos", .{
-                .root_source_file = b.path("src/os_compat.zig"),
-                .target = host_target,
-                .optimize = optimize,
-            });
-            const mac_tcp = b.addModule("tcp_macos", .{
-                .root_source_file = b.path("sdk/zig/tcp.zig"),
-                .target = host_target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "os_compat", .module = mac_os_compat }},
-            });
-            const mac_protocol = b.addModule("protocol_macos", .{
-                .root_source_file = b.path("sdk/zig/protocol.zig"),
-                .target = host_target,
-                .optimize = optimize,
-            });
-            const mac_sdk = b.addModule("determinismo_macos", .{
-                .root_source_file = b.path("sdk/zig/determinismo.zig"),
-                .target = host_target,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "tcp", .module = mac_tcp },
-                    .{ .name = "protocol", .module = mac_protocol },
-                    .{ .name = "os_compat", .module = mac_os_compat },
-                },
-            });
+            const mac_sdk = mac_sdk_module_opt.?;
+            const mac_os_compat = b.modules.get("os_compat_macos").?;
+            const mac_protocol = b.modules.get("protocol_macos").?;
             const mac_core = b.addModule("core_macos", .{
                 .root_source_file = b.path("src/core/core.zig"),
                 .target = host_target,
@@ -300,6 +312,24 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "os_compat", .module = mac_os_compat },
                 },
             });
+            // ARM64 libvoidstar.o inside sdk.tar for static Linux/ARM64 workloads built on macOS.
+            const mac_sdk_pack_run = b.addRunArtifact(sdk_pack);
+            const mac_sdk_tar = mac_sdk_pack_run.addOutputFileArg("sdk-arm64.tar");
+            mac_sdk_pack_run.addDirectoryArg(b.path("sdk"));
+            program_inputs(b, mac_sdk_pack_run, "sdk", "");
+            const arm64_voidstar_object = b.addObject(.{
+                .name = "libvoidstar-arm64",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("guest/runtime/voidstar.zig"),
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .none, .cpu_model = .baseline }),
+                    .optimize = .ReleaseSafe,
+                    .pic = true,
+                    .strip = true,
+                    .stack_check = false,
+                }),
+            });
+            mac_sdk_pack_run.addPrefixedFileArg("lib/libvoidstar.o=", arm64_voidstar_object.getEmittedBin());
+            const mac_sdk_tar_module = b.createModule(.{ .root_source_file = mac_sdk_tar });
             const mac_build_options = b.addOptions();
             mac_build_options.addOption([]const u8, "commit", commit);
             mac_build_options.addOption([]const u8, "core_id", core_id_of(b, host_target, optimize));
@@ -314,7 +344,7 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "build_options", .module = mac_build_options.createModule() },
                         .{ .name = "core", .module = mac_core },
                         .{ .name = "os_compat", .module = mac_os_compat },
-                        .{ .name = "sdk_tar", .module = sdk_tar_module },
+                        .{ .name = "sdk_tar", .module = mac_sdk_tar_module },
                         .{ .name = "regex", .module = regex_module },
                     },
                 }),
@@ -405,24 +435,89 @@ pub fn build(b: *std.Build) void {
         .{ .name = "det-selftest-sum", .path = "tests/mutate/sum_test.zig" },
         .{ .name = "det-fake-explore", .path = "tests/selftest/fake_explore.zig" },
     };
+    // On macOS, default example workloads to ARM64 Linux (matching HVF guests) and also install
+    // a native `<name>.macos` sibling for host `--describe` / `--check` automatically.
+    const explicit_target = b.user_input_options.contains("target");
+    const macos_default_workloads = host_is_macos and !explicit_target;
+    const workload_target = if (macos_default_workloads or is_macos) arm64_linux else target;
+    const workload_sdk = if (macos_default_workloads or is_macos) arm64_sdk else sdk;
+    const workload_tcp = if (macos_default_workloads or is_macos) arm64_tcp else tcp;
+    const workload_resp = if (macos_default_workloads or is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/bank/resp.zig"),
+        .target = workload_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tcp", .module = workload_tcp }},
+    }) else resp;
+    const workload_pg = if (macos_default_workloads or is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/shop/pg.zig"),
+        .target = workload_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "determinismo", .module = workload_sdk }},
+    }) else pg;
+    const workload_nrepl = if (macos_default_workloads or is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/nrepl/client.zig"),
+        .target = workload_target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "determinismo", .module = workload_sdk }},
+    }) else nrepl;
+    const mac_resp_opt: ?*std.Build.Module = if (host_is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/bank/resp.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tcp", .module = b.modules.get("tcp_macos").? }},
+    }) else null;
+    const mac_pg_opt: ?*std.Build.Module = if (host_is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/shop/pg.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "determinismo", .module = mac_sdk_module_opt.? }},
+    }) else null;
+    const mac_nrepl_opt: ?*std.Build.Module = if (host_is_macos) b.createModule(.{
+        .root_source_file = b.path("examples/nrepl/client.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "determinismo", .module = mac_sdk_module_opt.? }},
+    }) else null;
+
     for (guest_programs) |program| {
+        const is_example = std.mem.startsWith(u8, program.path, "examples/");
         const guest_exe = b.addExecutable(.{
             .name = program.name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(program.path),
-                .target = target,
+                .target = if (is_example and macos_default_workloads) workload_target else target,
                 .optimize = optimize,
                 .imports = &.{
-                    .{ .name = "determinismo", .module = sdk },
-                    .{ .name = "resp", .module = resp },
-                    .{ .name = "nrepl", .module = nrepl },
-                    .{ .name = "pg", .module = pg },
+                    .{ .name = "determinismo", .module = if (is_example and macos_default_workloads) workload_sdk else sdk },
+                    .{ .name = "resp", .module = if (is_example and macos_default_workloads) workload_resp else resp },
+                    .{ .name = "nrepl", .module = if (is_example and macos_default_workloads) workload_nrepl else nrepl },
+                    .{ .name = "pg", .module = if (is_example and macos_default_workloads) workload_pg else pg },
                 },
             }),
         });
         check.dependOn(&guest_exe.step);
-        if (std.mem.startsWith(u8, program.path, "examples/")) {
+        if (is_example) {
             phases.workload(b, program.name, guest_exe);
+            if (macos_default_workloads) {
+                const mac_exe = b.addExecutable(.{
+                    .name = b.fmt("{s}.macos", .{program.name}),
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path(program.path),
+                        .target = b.graph.host,
+                        .optimize = optimize,
+                        .imports = &.{
+                            .{ .name = "determinismo", .module = mac_sdk_module_opt.? },
+                            .{ .name = "resp", .module = mac_resp_opt.? },
+                            .{ .name = "nrepl", .module = mac_nrepl_opt.? },
+                            .{ .name = "pg", .module = mac_pg_opt.? },
+                        },
+                    }),
+                });
+                const mac_installed = b.addInstallBinFile(mac_exe.getEmittedBin(), b.fmt("{s}.macos", .{program.name}));
+                const step = &b.top_level_steps.get(program.name).?.step;
+                step.dependOn(&mac_installed.step);
+                check.dependOn(&mac_exe.step);
+            }
         } else {
             phases.install(b, if (std.mem.startsWith(u8, program.path, "tests/")) phases.selftest else phases.guest, guest_exe);
         }
@@ -619,7 +714,7 @@ pub fn build(b: *std.Build) void {
     const race = b.addExecutable(.{
         .name = "race",
         .root_module = b.createModule(.{
-            .target = target,
+            .target = workload_target,
             .optimize = .Debug,
             .link_libc = true,
             .link_libcpp = true,
@@ -636,7 +731,7 @@ pub fn build(b: *std.Build) void {
     const race_instrumented = b.addExecutable(.{
         .name = "race-instrumented",
         .root_module = b.createModule(.{
-            .target = target,
+            .target = workload_target,
             .optimize = .Debug,
             .link_libc = true,
             .link_libcpp = true,
@@ -689,9 +784,9 @@ pub fn build(b: *std.Build) void {
         .name = "race-zig",
         .root_module = b.createModule(.{
             .root_source_file = b.path("examples/race/race.zig"),
-            .target = target,
+            .target = workload_target,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "determinismo", .module = sdk }},
+            .imports = &.{.{ .name = "determinismo", .module = workload_sdk }},
         }),
     });
     race_zig.sanitize_coverage_trace_pc_guard = true;
@@ -703,7 +798,7 @@ pub fn build(b: *std.Build) void {
         .name = "race-held",
         .root_module = b.createModule(.{
             .root_source_file = b.path("examples/race/race_held.zig"),
-            .target = target,
+            .target = workload_target,
             .optimize = .Debug,
         }),
     });
@@ -714,7 +809,7 @@ pub fn build(b: *std.Build) void {
         .name = "race-crowd",
         .root_module = b.createModule(.{
             .root_source_file = b.path("examples/race/race_crowd.zig"),
-            .target = target,
+            .target = workload_target,
             .optimize = .Debug,
         }),
     });

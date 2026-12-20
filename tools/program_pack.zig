@@ -25,7 +25,13 @@ const clojure_header =
     \\# A determinismo test program in Clojure (sdk/clojure's determinismo.workload): this file is
     \\# a shell script and, after it, a jar of its sources (tools/program_pack.zig).
     \\classpath=/usr/share/java/clojure.jar:/usr/share/java/spec.alpha.jar:/usr/share/java/core.specs.alpha.jar
-    \\[ -f /opt/workload/classpath ] && classpath=$(cat /opt/workload/classpath)
+    \\if [ -f /opt/workload/classpath ]; then
+    \\  classpath=$(cat /opt/workload/classpath)
+    \\elif [ -n "${{DETERMINISMO_CLOJURE_CP:-}}" ]; then
+    \\  classpath="$DETERMINISMO_CLOJURE_CP"
+    \\elif [ ! -f /usr/share/java/clojure.jar ] && command -v clojure >/dev/null 2>&1; then
+    \\  classpath=$(clojure -Spath)
+    \\fi
     \\exec java --enable-native-access=ALL-UNNAMED -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xmx160m \
     \\  -cp "$0:$classpath" clojure.main -m {s} "$@"
     \\
@@ -46,7 +52,7 @@ const jank_header =
     \\# <explorer>.libdeterminismo.h), under the name the SDK includes, in a directory of its own.
     \\include="$self.include"
     \\mkdir -p "$include"
-    \\ln -sf "${{DETERMINISMO_LIBRARY%.so}}.h" "$include/libdeterminismo.h"
+    \\ln -sf "${{DETERMINISMO_LIBRARY%.*}}.h" "$include/libdeterminismo.h"
     \\exec "$jank" --module-path "$self.jar" -I "$include" \
     \\  "-l$DETERMINISMO_LIBRARY" run-main {s} -- "$@"
     \\

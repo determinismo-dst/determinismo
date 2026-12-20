@@ -7,9 +7,10 @@ COPY sdk/rust /src/sdk/rust
 COPY examples/race/rust /src/examples/race/rust
 WORKDIR /src/examples/race/rust
 RUN rm -rf /src/sdk/rust/target && \
+    TARGET="$(rustc -vV | awk '/^host:/{print $2}')" && \
     RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc-guard" \
-    cargo build --release --target x86_64-unknown-linux-gnu --quiet && \
-    cp target/x86_64-unknown-linux-gnu/release/race /race
+    cargo build --release --target "${TARGET}" --quiet && \
+    cp "target/${TARGET}/release/race" /race
 
 FROM docker.io/library/debian:bookworm-slim
 COPY --from=build /race /usr/local/bin/race

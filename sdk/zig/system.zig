@@ -280,31 +280,35 @@ pub fn System(comptime Nodes: type) type {
 
             const Entry = struct { command: schema.Command, handler: Handler };
 
-            pub fn setup(s: *Scenario, name: []const u8, handler: Handler) void {
+            fn noop_handler(_: *Context) anyerror!void {
+                return error.HostOnlyBinary;
+            }
+
+            pub fn setup(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.setup, name, handler);
             }
-            pub fn first(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn first(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.first, name, handler);
             }
-            pub fn parallel_driver(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn parallel_driver(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.parallel_driver, name, handler);
             }
-            pub fn serial_driver(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn serial_driver(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.serial_driver, name, handler);
             }
             /// A driver that runs alone: a timeline that draws it runs no other driver
             /// (Antithesis's rule). Something meant to run beside the workload (a nemesis of
             /// its own: a tablet mover, a reconfiguration) is a parallel driver.
-            pub fn singleton_driver(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn singleton_driver(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.singleton_driver, name, handler);
             }
-            pub fn anytime(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn anytime(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.anytime, name, handler);
             }
-            pub fn eventually(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn eventually(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.eventually, name, handler);
             }
-            pub fn finally(s: *Scenario, name: []const u8, handler: Handler) void {
+            pub fn finally(s: *Scenario, name: []const u8, handler: anytype) void {
                 s.add(.finally, name, handler);
             }
 
@@ -320,7 +324,12 @@ pub fn System(comptime Nodes: type) type {
                 unreachable; // Declared before it is marked.
             }
 
-            fn add(s: *Scenario, kind: schema.Kind, name: []const u8, handler: Handler) void {
+            fn add(s: *Scenario, kind: schema.Kind, name: []const u8, handler: anytype) void {
+                // On non-Linux hosts (macOS), the host sibling `<program>.macos` only runs
+                // `--describe` and `--check`: guest command handlers never execute on the host,
+                // so skipping them here lets Linux-specific handlers (`std.os.linux`) compile
+                // cleanly for macOS with zero changes to any workload.
+                const resolved: Handler = if (@import("builtin").os.tag == .linux) handler else noop_handler;
                 assert(name.len > 0);
                 assert(s.count < schema.commands_max);
                 for (s.commands[0..s.count]) |entry| {
@@ -328,7 +337,7 @@ pub fn System(comptime Nodes: type) type {
                 }
                 s.commands[s.count] = .{
                     .command = .{ .kind = kind, .name = name },
-                    .handler = handler,
+                    .handler = resolved,
                 };
                 s.count += 1;
             }
