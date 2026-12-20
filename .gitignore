@@ -40,3 +40,5 @@ plugins/clojure/proposed/
 examples/jank-interop/jank-coverage/*.tar
 # Plugins built beside their sources (api's wasm-build).
 plugins/wasm/*.wasm
+# Reusable Rust services build outputs.
+services/*/target/

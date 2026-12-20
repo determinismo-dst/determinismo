@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "determinismo-s3"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Crash-durable, multi-bucket S3-compatible object store with deterministic cloud fault injection for Determinismo"
+
+[features]
+default = []
+coverage = ["determinismo/coverage"]
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+determinismo = { path = "../../sdk/rust" }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+url = "2"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1", "server"] }
+tempfile = "3"
