@@ -12,8 +12,12 @@
   brew install duckdb erofs-utils
   ```
 - Optional:
-  - Container runtime (`podman`, `docker`, or `nerdctl`) for `linux/arm64` OCI node images (`DETERMINISMO_CONTAINER_TOOL` defaults to `podman`)
-  - Java + Clojure (`brew install openjdk clojure/tools/clojure`) if running Elle host checks (the native JVM `checkers/elle` service starts automatically on port `7700`)
+  - Container runtime (`podman`, `docker`, or `nerdctl`) for `linux/arm64` OCI images and Dockerfiles (`determinismo` auto-detects `podman`, then `docker`, then `nerdctl`, or respects `DETERMINISMO_CONTAINER_TOOL`):
+    ```sh
+    brew install podman
+    podman machine init --cpus 4 --memory 4096 --now
+    ```
+  - Java + Clojure (`brew install openjdk clojure/tools/clojure`) for Clojure workloads (`datalevin-test`, `datomic-test`, etc.) and host-side Elle checks (the native JVM `checkers/elle` service starts automatically on port `7700`)
 
 ## 1. Build determinismo + ARM64 guest runtime
 
@@ -23,6 +27,7 @@ zig build macos
 
 This builds and installs:
 - `zig-out/bin/determinismo` — native `aarch64-macos` binary linked against `Hypervisor.framework`, DuckDB, zstd, and WAMR, ad-hoc codesigned with `hvf/vmm/hvf.entitlements`.
+- `zig-out/bin/libdeterminismo.dylib` (+ `.json` and `.h`) — native macOS FFI library for Clojure and jank workloads' host `--describe` / `--check` calls.
 - `zig-out/guest-arm64/` — all 17 ARM64 Linux guest runtime tools (`det-init` .. `det-sinks`), `libvoidstar.so`, and `libdeterminismo.so`.
 
 ## 2. Build the ARM64 guest kernel and initramfs (one-time)
@@ -46,26 +51,23 @@ guest/kernel/arm64/build-initrd.sh .macos-hvf/base-arm64.cpio
 guest/kernel/arm64/build-initrd.sh --from-base .macos-hvf/base-arm64.cpio .macos-hvf/base-arm64.cpio
 ```
 
-## 3. Workload binaries (`<program>` + `<program>.macos`)
+## 3. Build workloads (same command as Linux)
 
-Inside the VM, the guest runs `aarch64-linux-musl` ELF binaries. On macOS, `--describe` and host checks (such as Elle) run on the macOS host, so place a native macOS build alongside the guest binary with a `.macos` suffix:
-
-```sh
-# Guest binary (runs inside ARM64 Linux VM):
-zig build my-workload -Dtarget=aarch64-linux-musl
-
-# Host sibling (runs --describe and host checks natively on macOS):
-zig build my-workload -Dtarget=native
-cp zig-out/bin/my-workload /path/to/my-workload.macos
-```
-
-`determinismo` automatically pairs `<program>` with `<program>.macos` during `prepare`, `checks`, and `replays`.
-
-If your OCI images are managed by Docker instead of Podman, set:
+In `determinismo`, `determinismo-workloads`, and `determinismo-examples`, building any workload on macOS uses the exact same command as Linux:
 
 ```sh
-export DETERMINISMO_CONTAINER_TOOL=docker
+zig build bank-test       # or: zig build workloads
 ```
+
+On macOS hosts, `build.zig` automatically emits:
+- `zig-out/bin/<workload>` — the `aarch64-linux-musl` ELF binary that runs inside the ARM64 Linux VM.
+- `zig-out/bin/<workload>.macos` — the native `aarch64-macos` host sibling used by `--describe` and host-side checks (such as Elle).
+
+Clojure workloads (e.g. `datalevin-test`, `datomic-test`) are packed into a single executable script that works on both Linux and macOS using `libdeterminismo.dylib`.
+
+`determinismo` automatically pairs `<program>` with `<program>.macos` during `prepare`, `checks`, and `replays` — pass `--program zig-out/bin/<workload>` just like on Linux.
+
+To override the detected container tool, set `DETERMINISMO_CONTAINER_TOOL=docker` (or `podman` / `nerdctl`).
 
 ## 4. Explore, serve, and analyze
 
