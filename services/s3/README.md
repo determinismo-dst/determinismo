@@ -28,7 +28,8 @@ Controlled via `POST /_faults` (persisted on `/data/faults.json` across restarts
   "transient_pct": 3,
   "post_commit_503_pct": 4,
   "truncated_range_pct": 2,
-  "latency_spike_pct": 3
+  "latency_spike_pct": 3,
+  "list_page_cap": 6
 }
 ```
 
@@ -38,6 +39,7 @@ Controlled via `POST /_faults` (persisted on `/data/faults.json` across restarts
 | `post_commit_503_pct` | Persists conditional PUT durably to disk, then returns `503 SlowDown` | Ambiguous-commit recovery (`412` → `HEAD` / metadata verification) |
 | `truncated_range_pct` | Truncates `206 Partial Content` `Range` GET bodies | Short-read detection & retry (catches unhandled short-read panics) |
 | `latency_spike_pct` | Adds 30–160 ms deterministic delay on writes & listings | CAS / fencing / leader-election race windows |
+| `list_page_cap` | Caps `ListObjectsV2` page sizes to `2..=cap` with `IsTruncated=true` + `NextContinuationToken` | Multi-page continuation-token listing loops across WAL/manifest/GC |
 
 ## Control Endpoints (Never Faulted)
 

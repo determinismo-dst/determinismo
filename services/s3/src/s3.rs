@@ -47,6 +47,10 @@ pub struct FaultConfig {
     pub truncated_range_pct: u32,
     #[serde(default = "default_latency_spike_pct")]
     pub latency_spike_pct: u32,
+    /// When > 0 and faults are enabled, caps ListObjectsV2 page size to 2..=list_page_cap
+    /// (100% RFC-valid S3 behavior) to force multi-page continuation-token pagination loops.
+    #[serde(default = "default_list_page_cap")]
+    pub list_page_cap: u32,
 }
 
 fn default_transient_pct() -> u32 {
@@ -61,6 +65,9 @@ fn default_truncated_range_pct() -> u32 {
 fn default_latency_spike_pct() -> u32 {
     3
 }
+fn default_list_page_cap() -> u32 {
+    6
+}
 
 impl Default for FaultConfig {
     fn default() -> Self {
@@ -70,6 +77,7 @@ impl Default for FaultConfig {
             post_commit_503_pct: default_post_commit_503_pct(),
             truncated_range_pct: default_truncated_range_pct(),
             latency_spike_pct: default_latency_spike_pct(),
+            list_page_cap: default_list_page_cap(),
         }
     }
 }
@@ -80,6 +88,7 @@ struct FaultStats {
     post_commit_503_injected: AtomicU64,
     truncated_range_injected: AtomicU64,
     latency_spikes_injected: AtomicU64,
+    paginated_lists_injected: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -528,6 +537,7 @@ struct FaultsPatchReq {
     post_commit_503_pct: Option<u32>,
     truncated_range_pct: Option<u32>,
     latency_spike_pct: Option<u32>,
+    list_page_cap: Option<u32>,
 }
 
 async fn maybe_inject_pre_fault(
@@ -621,6 +631,7 @@ async fn handle(
                         "post_commit_503_injected": stats.post_commit_503_injected.load(Ordering::Relaxed),
                         "truncated_range_injected": stats.truncated_range_injected.load(Ordering::Relaxed),
                         "latency_spikes_injected": stats.latency_spikes_injected.load(Ordering::Relaxed),
+                        "paginated_lists_injected": stats.paginated_lists_injected.load(Ordering::Relaxed),
                     }
                 }),
             ));
@@ -646,6 +657,9 @@ async fn handle(
                 }
                 if let Some(v) = patch.latency_spike_pct {
                     cfg.latency_spike_pct = v.min(100);
+                }
+                if let Some(v) = patch.list_page_cap {
+                    cfg.list_page_cap = v;
                 }
                 st.set_faults(cfg.clone());
                 cfg
@@ -823,6 +837,20 @@ async fn handle(
                 .get("max-keys")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1000);
+            // Valid S3 behavior: ListObjectsV2 may return fewer keys than max-keys with
+            // IsTruncated=true and NextContinuationToken. Under fault mode, cap pages to
+            // 2..=list_page_cap (when no delimiter) to exercise multi-page continuation loops.
+            let eff_max_keys = if fault_cfg.enabled
+                && fault_cfg.list_page_cap >= 2
+                && delimiter.is_empty()
+                && determinismo::random_below(100) < 35
+            {
+                let span = (fault_cfg.list_page_cap - 1) as u64;
+                let cap = 2 + (determinismo::random_below(span) as usize);
+                max_keys.min(cap)
+            } else {
+                max_keys
+            };
 
             let bucket_prefix = format!("{}/", bucket);
             let full_prefix = format!("{}{}", bucket_prefix, prefix);
@@ -847,12 +875,22 @@ async fn handle(
                         continue;
                     }
                 }
-                if contents.len() >= max_keys {
+                if contents.len() >= eff_max_keys {
                     truncated = true;
                     next_token = contents.last().map(|(lk, _): &(String, ObjMeta)| lk.clone());
                     break;
                 }
                 contents.push((k.to_string(), meta.clone()));
+            }
+            if truncated && eff_max_keys < max_keys {
+                fault_stats
+                    .paginated_lists_injected
+                    .fetch_add(1, Ordering::Relaxed);
+                determinismo::sometimes!(
+                    true,
+                    "s3: returned paginated ListObjectsV2 page",
+                    &determinismo::json!({ "bucket": bucket, "page_size": contents.len() })
+                );
             }
 
             let mut xml = format!(
@@ -1504,6 +1542,44 @@ mod tests {
             hdrs.get("x-amz-meta-putid").unwrap().to_str().unwrap(),
             "ULID999"
         );
+
+        // Verify multi-page ListObjectsV2 continuation-token pagination returns all keys cleanly
+        for idx in 0..7u32 {
+            let uri = format!("/mybucket/page/k{:02}", idx);
+            let (st, _, _) = http_req(addr2, Method::PUT, &uri, &[], b"v").await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let mut seen_keys = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let uri = match &token {
+                Some(t) => format!(
+                    "/mybucket?list-type=2&prefix=page/&max-keys=2&continuation-token={}",
+                    t
+                ),
+                None => "/mybucket?list-type=2&prefix=page/&max-keys=2".to_string(),
+            };
+            let (st, _, body) = http_req(addr2, Method::GET, &uri, &[], &[]).await;
+            assert_eq!(st, StatusCode::OK);
+            let s = String::from_utf8_lossy(&body);
+            let mut rest = s.as_ref();
+            while let Some(pos) = rest.find("<Key>") {
+                let after = &rest[pos + 5..];
+                let end = after.find("</Key>").unwrap();
+                seen_keys.push(after[..end].to_string());
+                rest = &after[end + 6..];
+            }
+            if let Some(pos) = s.find("<NextContinuationToken>") {
+                let after = &s[pos + 23..];
+                let end = after.find("</NextContinuationToken>").unwrap();
+                token = Some(after[..end].to_string());
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_keys.len(), 7);
+        assert_eq!(seen_keys[0], "page/k00");
+        assert_eq!(seen_keys[6], "page/k06");
 
         handle2.abort();
     }
