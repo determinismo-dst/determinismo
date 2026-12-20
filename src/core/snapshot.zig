@@ -202,6 +202,7 @@ pub fn map_fd(snapshot: *const Snapshot) linux.fd_t {
 pub fn overlay_apply(snapshot: *const Snapshot, memory: []align(std.heap.page_size_min) u8) !void {
     if (snapshot.base_fd < 0) return;
     assert(memory.len == snapshot.memory_size);
+    if (macos_overlay) return overlay_apply_packed(snapshot.memory_fd, memory);
     var offset: u64 = 0;
     while (offset < memory.len) {
         const data = linux.lseek(snapshot.memory_fd, @intCast(offset), seek_data);
@@ -221,6 +222,7 @@ pub fn overlay_apply(snapshot: *const Snapshot, memory: []align(std.heap.page_si
 pub fn memory_read(snapshot: *const Snapshot, buffer: []u8, offset: u64) !void {
     if (snapshot.base_fd < 0) return pread_all(snapshot.memory_fd, buffer, offset);
     try pread_all(snapshot.base_fd, buffer, offset);
+    if (macos_overlay) return memory_read_packed(snapshot.memory_fd, buffer, offset);
     const end = offset + buffer.len;
     var at = offset;
     while (at < end) {
@@ -239,6 +241,134 @@ pub fn memory_read(snapshot: *const Snapshot, buffer: []u8, offset: u64) !void {
 const seek_data: usize = if (@import("builtin").os.tag == .macos) 4 else 3;
 const seek_hole: usize = if (@import("builtin").os.tag == .macos) 3 else 4;
 
+/// On macOS, memfd_create is backed by an unlinked APFS file, and APFS coalesces small unwritten
+/// holes between sparse pwrites into allocated zero-filled extents: SEEK_DATA then reports
+/// untouched root pages as zero-filled data and corrupts restored VMs. Store overlay diffs as
+/// packed (page_index, page_bytes) records read purely via pread_all: no sparse-file dependence,
+/// no APFS extent bloat, and safe across concurrent forked workers sharing snapshot.memory_fd.
+const macos_overlay = @import("builtin").os.tag == .macos;
+const overlay_magic: u64 = 0x4445545f4f564c31;
+const overlay_batch_entries = 64;
+
+const OverlayHeader = extern struct {
+    magic: u64 = overlay_magic,
+    page_size: u64 = page_size,
+    page_count: u64 = 0,
+};
+
+const OverlayEntry = extern struct {
+    page_index: u64,
+    data: [page_size]u8,
+};
+
+fn overlay_create() !linux.fd_t {
+    const created = linux.memfd_create("guest-ram-overlay", 0);
+    if (linux.errno(created) != .SUCCESS) return error.Memfd;
+    const fd: linux.fd_t = @intCast(created);
+    errdefer _ = linux.close(fd);
+    const header: OverlayHeader = .{};
+    try pwrite_all(fd, std.mem.asBytes(&header), 0);
+    return fd;
+}
+
+fn overlay_finish(fd: linux.fd_t, page_count: u64) !void {
+    const header: OverlayHeader = .{ .page_count = page_count };
+    try pwrite_all(fd, std.mem.asBytes(&header), 0);
+}
+
+fn overlay_read_header(fd: linux.fd_t) !OverlayHeader {
+    var header: OverlayHeader = undefined;
+    try pread_all(fd, std.mem.asBytes(&header), 0);
+    if (header.magic != overlay_magic or header.page_size != page_size) return error.NotASnapshot;
+    return header;
+}
+
+fn overlay_apply_packed(fd: linux.fd_t, memory: []align(page_size) u8) !void {
+    const header = try overlay_read_header(fd);
+    if (header.page_count == 0) return;
+    const batch = try std.heap.page_allocator.alloc(OverlayEntry, overlay_batch_entries);
+    defer std.heap.page_allocator.free(batch);
+    const total_pages = memory.len / page_size;
+    var done: u64 = 0;
+    while (done < header.page_count) {
+        const count: usize = @intCast(@min(batch.len, header.page_count - done));
+        const file_off = @sizeOf(OverlayHeader) + done * @sizeOf(OverlayEntry);
+        try pread_all(fd, std.mem.sliceAsBytes(batch[0..count]), file_off);
+        for (batch[0..count]) |*entry| {
+            if (entry.page_index >= total_pages) return error.SnapshotTruncated;
+            @memcpy(memory[@as(usize, @intCast(entry.page_index)) * page_size ..][0..page_size], &entry.data);
+        }
+        done += count;
+    }
+}
+
+fn memory_read_packed(fd: linux.fd_t, buffer: []u8, offset: u64) !void {
+    const header = try overlay_read_header(fd);
+    if (header.page_count == 0 or buffer.len == 0) return;
+    const batch = try std.heap.page_allocator.alloc(OverlayEntry, overlay_batch_entries);
+    defer std.heap.page_allocator.free(batch);
+    const end = offset + buffer.len;
+    var done: u64 = 0;
+    while (done < header.page_count) {
+        const count: usize = @intCast(@min(batch.len, header.page_count - done));
+        const file_off = @sizeOf(OverlayHeader) + done * @sizeOf(OverlayEntry);
+        try pread_all(fd, std.mem.sliceAsBytes(batch[0..count]), file_off);
+        for (batch[0..count]) |*entry| {
+            const pstart = entry.page_index * page_size;
+            const pend = pstart + page_size;
+            if (pend <= offset or pstart >= end) continue;
+            const lo = @max(offset, pstart);
+            const hi = @min(end, pend);
+            @memcpy(
+                buffer[@intCast(lo - offset) .. @intCast(hi - offset)],
+                entry.data[@intCast(lo - pstart) .. @intCast(hi - pstart)],
+            );
+        }
+        done += count;
+    }
+}
+
+fn memory_differences_packed(memory: []align(page_size) u8, base_fd: linux.fd_t) !linux.fd_t {
+    const fd = try overlay_create();
+    errdefer _ = linux.close(fd);
+    const read_pages = 128;
+    const root_chunk = try std.heap.page_allocator.alloc(u8, read_pages * page_size);
+    defer std.heap.page_allocator.free(root_chunk);
+    const out_batch = try std.heap.page_allocator.alloc(OverlayEntry, overlay_batch_entries);
+    defer std.heap.page_allocator.free(out_batch);
+    var out_used: usize = 0;
+    var written_count: u64 = 0;
+    const pages = memory.len / page_size;
+    var page_idx: usize = 0;
+    while (page_idx < pages) {
+        const count = @min(read_pages, pages - page_idx);
+        const bytes_len = count * page_size;
+        try pread_all(base_fd, root_chunk[0..bytes_len], page_idx * page_size);
+        for (0..count) |i| {
+            const at = page_idx + i;
+            const mine = memory[at * page_size ..][0..page_size];
+            const root_bytes = root_chunk[i * page_size ..][0..page_size];
+            if (std.mem.eql(u8, mine, root_bytes)) continue;
+            out_batch[out_used] = .{ .page_index = at, .data = mine.* };
+            out_used += 1;
+            if (out_used == out_batch.len) {
+                const off = @sizeOf(OverlayHeader) + written_count * @sizeOf(OverlayEntry);
+                try pwrite_all(fd, std.mem.sliceAsBytes(out_batch[0..out_used]), off);
+                written_count += out_used;
+                out_used = 0;
+            }
+        }
+        page_idx += count;
+    }
+    if (out_used > 0) {
+        const off = @sizeOf(OverlayHeader) + written_count * @sizeOf(OverlayEntry);
+        try pwrite_all(fd, std.mem.sliceAsBytes(out_batch[0..out_used]), off);
+        written_count += out_used;
+    }
+    try overlay_finish(fd, written_count);
+    return fd;
+}
+
 /// The pages of `memory` (a branch's copy-on-write view of the root's memfd `base_fd`) that differ
 /// from the root's, in a memfd of their own (zeros written where the root's page was not): those
 /// this process holds anonymously (/proc/self/pagemap: present and not the file's, or swapped
@@ -247,22 +377,9 @@ fn memory_differences(memory: []align(std.heap.page_size_min) u8, base_fd: linux
     const page = std.heap.page_size_min;
     assert(memory.len % page == 0);
     assert(base_fd >= 0);
+    if (macos_overlay) return memory_differences_packed(memory, base_fd);
     const fd = try memfd(memory.len);
     errdefer _ = linux.close(fd);
-    if (hvf.enabled) {
-        // macOS has no /proc/self/pagemap: compare each page directly against base_fd.
-        const pages = memory.len / page;
-        var root_page: [page]u8 align(page) = undefined;
-        for (0..pages) |at| {
-            const offset = at * page;
-            const mine = memory[offset..][0..page];
-            try pread_all(base_fd, &root_page, offset);
-            if (std.mem.eql(u8, mine, &root_page)) continue;
-            const written = linux.pwrite(fd, mine.ptr, page, @intCast(offset));
-            if (linux.errno(written) != .SUCCESS or written != page) return error.Write;
-        }
-        return fd;
-    }
     const opened = linux.open("/proc/self/pagemap", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return error.Pagemap;
     const pagemap: linux.fd_t = @intCast(opened);
@@ -327,10 +444,14 @@ test "a branch of the root captures only the pages that differ from it, and a br
     try snapshot.capture_memory(branch, root, true);
     defer _ = linux.close(snapshot.memory_fd);
     try std.testing.expectEqual(root, snapshot.base_fd);
-    // Its memfd holds three pages, the ones that differ.
+    // Its memfd holds three pages, the ones that differ (plus header block on macOS packed format).
     var stat: linux.Statx = undefined;
     try std.testing.expect(linux.errno(linux.statx(snapshot.memory_fd, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &stat)) == .SUCCESS);
-    try std.testing.expectEqual(@as(u64, 3 * page), stat.blocks * 512);
+    if (macos_overlay) {
+        try std.testing.expect(stat.blocks * 512 >= 3 * page and stat.blocks * 512 <= 4 * page);
+    } else {
+        try std.testing.expectEqual(@as(u64, 3 * page), stat.blocks * 512);
+    }
     // Read whole, and as a branch of it maps it: the branch's memory.
     const whole = try std.testing.allocator.alloc(u8, branch.len);
     defer std.testing.allocator.free(whole);
@@ -344,6 +465,73 @@ test "a branch of the root captures only the pages that differ from it, and a br
     var part: [2 * page]u8 = undefined;
     try snapshot.memory_read(&part, 4 * page);
     try std.testing.expectEqualSlices(u8, branch[4 * page ..][0 .. 2 * page], &part);
+}
+
+test "overlay diffs preserve unchanged root pages across dense sparse writes and concurrent workers" {
+    const page = std.heap.page_size_min;
+    const pages = 4096;
+    const root = try memfd(pages * page);
+    defer _ = linux.close(root);
+    // Fill root with non-zero page-identifying bytes so any zeroed-out hole is caught immediately.
+    const fill_chunk = try std.heap.page_allocator.alloc(u8, 128 * page);
+    defer std.heap.page_allocator.free(fill_chunk);
+    var p: usize = 0;
+    while (p < pages) : (p += 128) {
+        for (0..128) |i| {
+            @memset(fill_chunk[i * page ..][0..page], @intCast(((p + i) % 251) + 1));
+        }
+        try pwrite_all(root, fill_chunk, p * page);
+    }
+    const addr = linux.mmap(null, pages * page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, root, 0);
+    try std.testing.expect(linux.errno(addr) == .SUCCESS);
+    const branch = @as([*]align(page) u8, @ptrFromInt(addr))[0 .. pages * page];
+    defer _ = linux.munmap(branch.ptr, branch.len);
+    // Dense sparse pattern (every 3rd page modified, every 9th zeroed) triggers APFS hole merging.
+    var i: usize = 0;
+    while (i < pages) : (i += 3) {
+        if (i % 9 == 0) {
+            @memset(branch[i * page ..][0..page], 0);
+        } else {
+            @memset(branch[i * page ..][0..page], 0xee);
+            branch[i * page + 17] = @truncate(i);
+        }
+    }
+    var snapshot: Snapshot = undefined;
+    snapshot.memory_fd = -1;
+    snapshot.memory_size = branch.len;
+    try snapshot.capture_memory(branch, root, true);
+    defer _ = linux.close(snapshot.memory_fd);
+    // Fork 4 concurrent workers applying the same shared overlay fd over root.
+    var pids: [4]linux.pid_t = undefined;
+    for (&pids) |*pid_out| {
+        const pid = linux.fork();
+        try std.testing.expect(linux.errno(pid) == .SUCCESS);
+        if (pid == 0) {
+            const child_addr = linux.mmap(
+                null,
+                branch.len,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE },
+                snapshot.map_fd(),
+                0,
+            );
+            if (linux.errno(child_addr) != .SUCCESS) linux.exit_group(2);
+            const child_mem = @as([*]align(page) u8, @ptrFromInt(child_addr))[0..branch.len];
+            snapshot.overlay_apply(child_mem) catch linux.exit_group(3);
+            if (!std.mem.eql(u8, branch, child_mem)) linux.exit_group(4);
+            linux.exit_group(0);
+        }
+        pid_out.* = @intCast(pid);
+    }
+    for (pids) |pid| {
+        var status: i32 = 0;
+        _ = linux.waitpid(pid, &status, 0);
+        try std.testing.expectEqual(@as(i32, 0), status);
+    }
+    // Also verify memory_read across boundary pages.
+    var slice: [4 * page]u8 = undefined;
+    try snapshot.memory_read(&slice, 2 * page + 123);
+    try std.testing.expectEqualSlices(u8, branch[2 * page + 123 ..][0 .. 4 * page], &slice);
 }
 
 const chunk_pages = 4096;
@@ -776,6 +964,23 @@ pub fn disk_exists(directory: []const u8, name: []const u8) bool {
 /// base) and its memory (Snapshot.root's memfd).
 pub const DiskRoot = struct { name: []const u8, fd: linux.fd_t };
 
+fn disk_chain_reaches(directory: []const u8, name: []const u8, target: []const u8) bool {
+    var current_buffer: [disk_name_max]u8 = undefined;
+    if (name.len > disk_name_max) return false;
+    @memcpy(current_buffer[0..name.len], name);
+    var current: []const u8 = current_buffer[0..name.len];
+    var depth: u32 = 0;
+    while (depth < disk_chain_max) : (depth += 1) {
+        if (depth > 0 and std.mem.eql(u8, current, target)) return true;
+        const header = disk_header(directory, current) catch return false;
+        const base = header.base_name();
+        if (base.len == 0) return false;
+        @memcpy(current_buffer[0..base.len], base);
+        current = current_buffer[0..base.len];
+    }
+    return false;
+}
+
 /// Loads `<directory>/<name>` and the chain of bases it needs: its memory into a memfd of its
 /// own, its checks' inputs into `check_buffer`. With `root`, a chain that reaches it stops there:
 /// the memfd holds only the pages above it (zeros written: a hole is the root's page), base_fd
@@ -791,6 +996,9 @@ pub fn disk_load(
     root: ?DiskRoot,
 ) !void {
     const cwd = std.Io.Dir.cwd();
+    const packed_overlay = macos_overlay and root != null and
+        disk_chain_reaches(directory, name, root.?.name);
+    var packed_count: u64 = 0;
     var memory_fd: ?linux.fd_t = null;
     errdefer if (memory_fd) |fd| {
         _ = linux.close(fd);
@@ -818,13 +1026,12 @@ pub fn disk_load(
         if (state.len != state_end + words * @sizeOf(u64)) return error.SnapshotTruncated;
         if (depth == 0) {
             @memcpy(std.mem.asBytes(snapshot), state[@sizeOf(DiskHeader)..][0..@sizeOf(Snapshot)]);
-            // Its every page loaded below: not over a root, and none itself (the tree says so).
             snapshot.base_fd = -1;
             snapshot.root = false;
             if (header.check_used > check_buffer.len) return error.SnapshotChecksTooLarge;
             @memcpy(check_buffer[0..header.check_used], state[@sizeOf(DiskHeader) + @sizeOf(Snapshot) ..][0..header.check_used]);
             if (snapshot.memory_size != header.memory_size) return error.SnapshotTruncated;
-            memory_fd = try memfd(header.memory_size);
+            memory_fd = if (packed_overlay) try overlay_create() else try memfd(header.memory_size);
             loaded = try arena.alloc(u64, words);
             @memset(loaded, 0);
         } else if (header.memory_size != snapshot.memory_size) return error.SnapshotChainDiffers;
@@ -835,13 +1042,64 @@ pub fn disk_load(
         if (linux.errno(opened) != .SUCCESS) return error.SnapshotMemoryMissing;
         const source: linux.fd_t = @intCast(opened);
         defer _ = linux.close(source);
-        try pages_apply(source, memory_fd.?, bitmap, loaded, root != null);
+        if (packed_overlay) {
+            try pages_apply_packed(source, memory_fd.?, bitmap, loaded, &packed_count);
+        } else {
+            try pages_apply(source, memory_fd.?, bitmap, loaded, root != null);
+        }
         const base = header.base_name();
         if (base.len == 0) break;
         current = try arena.dupe(u8, base);
     }
+    if (packed_overlay) try overlay_finish(memory_fd.?, packed_count);
     snapshot.memory_fd = memory_fd.?;
     snapshot.base_fd = over_root;
+}
+
+fn pages_apply_packed(
+    source: linux.fd_t,
+    target: linux.fd_t,
+    bitmap: []const u64,
+    loaded: []u64,
+    written_count: *u64,
+) !void {
+    const run_pages_max = 64;
+    const buffer = try std.heap.page_allocator.alloc(u8, run_pages_max * page_size);
+    defer std.heap.page_allocator.free(buffer);
+    const out_batch = try std.heap.page_allocator.alloc(OverlayEntry, run_pages_max);
+    defer std.heap.page_allocator.free(out_batch);
+    var page: usize = 0;
+    const pages = bitmap.len * 64;
+    while (page < pages) {
+        const word = bitmap[page / 64] & ~loaded[page / 64];
+        if (word >> @intCast(page % 64) == 0) {
+            page = (page / 64 + 1) * 64;
+            continue;
+        }
+        if (word & (@as(u64, 1) << @intCast(page % 64)) == 0) {
+            page += 1;
+            continue;
+        }
+        var end = page;
+        while (end < pages and end - page < run_pages_max) : (end += 1) {
+            const bit = @as(u64, 1) << @intCast(end % 64);
+            if (bitmap[end / 64] & bit == 0 or loaded[end / 64] & bit != 0) break;
+            loaded[end / 64] |= bit;
+        }
+        const count = end - page;
+        const bytes = buffer[0 .. count * page_size];
+        try pread_all(source, bytes, page * page_size);
+        for (0..count) |i| {
+            out_batch[i] = .{
+                .page_index = page + i,
+                .data = bytes[i * page_size ..][0..page_size].*,
+            };
+        }
+        const off = @sizeOf(OverlayHeader) + written_count.* * @sizeOf(OverlayEntry);
+        try pwrite_all(target, std.mem.sliceAsBytes(out_batch[0..count]), off);
+        written_count.* += count;
+        page = end;
+    }
 }
 
 /// The pages of `bitmap` not in `loaded` yet: copied from `source` (zeros skipped: a memfd reads
@@ -1105,9 +1363,13 @@ test "a chain on disk that reaches the root loads over it: only the pages above 
         var stat: linux.Statx = undefined;
         try std.testing.expect(linux.errno(linux.statx(loaded.memory_fd, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &stat)) == .SUCCESS);
         if (given != null) {
-            // Over the root: its three pages alone, the zeros among them.
+            // Over the root: its three pages alone, the zeros among them (+ metadata block on macOS).
             try std.testing.expectEqual(root, loaded.base_fd);
-            try std.testing.expectEqual(@as(u64, 3 * page_size), stat.blocks * 512);
+            if (macos_overlay) {
+                try std.testing.expect(stat.blocks * 512 >= 3 * page_size and stat.blocks * 512 <= 4 * page_size);
+            } else {
+                try std.testing.expectEqual(@as(u64, 3 * page_size), stat.blocks * 512);
+            }
         } else {
             try std.testing.expectEqual(@as(linux.fd_t, -1), loaded.base_fd);
             try std.testing.expect(stat.blocks * 512 > 3 * page_size);

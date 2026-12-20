@@ -4429,7 +4429,7 @@ fn run_loop_hvf(vm: *VM) !Outcome {
                         hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
                     },
                     hvf.hc_idle => {
-                        hvf.setHvcRet(&vm.hvf_handle, 0, 0, 0);
+                        hvf.setHvcRet0(&vm.hvf_handle, 0);
                         if (try vm.hvfHandleIdle()) |outcome| return outcome;
                     },
                     hvf.hc_exit => {

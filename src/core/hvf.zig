@@ -127,6 +127,7 @@ const c_api = if (enabled) struct {
         rng_seed: *const [64]u8,
     ) c_int;
     extern "c" fn hvf_run(h: *VmHandle, out: *Exit) c_int;
+    extern "c" fn hvf_set_hvc_ret0(h: *VmHandle, x0: u64) void;
     extern "c" fn hvf_set_hvc_ret(h: *VmHandle, x0: u64, x1: u64, x2: u64) void;
     extern "c" fn hvf_mmio_complete(h: *VmHandle, ex: *const Exit, read_val: u64) void;
     extern "c" fn hvf_set_spi(intid: u32, level: u32) void;
@@ -169,6 +170,11 @@ pub fn bootLinux(
 pub fn run(h: *VmHandle, out: *Exit) !void {
     if (!enabled) unreachable;
     if (c_api.hvf_run(h, out) != 0) return error.HvfRunFailed;
+}
+
+pub fn setHvcRet0(h: *VmHandle, x0: u64) void {
+    if (!enabled) unreachable;
+    c_api.hvf_set_hvc_ret0(h, x0);
 }
 
 pub fn setHvcRet(h: *VmHandle, x0: u64, x1: u64, x2: u64) void {

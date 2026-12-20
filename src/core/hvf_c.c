@@ -124,7 +124,6 @@ static const hv_sys_reg_t kSavedSysRegs[] = {
     HV_SYS_REG_SP_EL1,
     HV_SYS_REG_ELR_EL1,
     HV_SYS_REG_SPSR_EL1,
-    HV_SYS_REG_SCTLR_EL1,
     HV_SYS_REG_CPACR_EL1,
     HV_SYS_REG_TTBR0_EL1,
     HV_SYS_REG_TTBR1_EL1,
@@ -153,6 +152,8 @@ static const hv_sys_reg_t kSavedSysRegs[] = {
     HV_SYS_REG_APDBKEYHI_EL1,
     HV_SYS_REG_APGAKEYLO_EL1,
     HV_SYS_REG_APGAKEYHI_EL1,
+    // Restore SCTLR_EL1 last so TTBR0/1, TCR, MAIR, VBAR, CPACR, and PAC keys are active first.
+    HV_SYS_REG_SCTLR_EL1,
 };
 #define HVF_NUM_SYS_REGS 33U
 
@@ -783,6 +784,11 @@ int hvf_run(HvfVm *h, HvfExit *out) {
         out->ipa = ex->exception.physical_address;
         return -1;
     }
+}
+
+void hvf_set_hvc_ret0(HvfVm *h, uint64_t x0) {
+    hv_vcpu_t vcpu = (hv_vcpu_t)h->vcpu;
+    hv_vcpu_set_reg(vcpu, HV_REG_X0, x0);
 }
 
 void hvf_set_hvc_ret(HvfVm *h, uint64_t x0, uint64_t x1, uint64_t x2) {

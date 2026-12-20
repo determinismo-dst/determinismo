@@ -403,6 +403,47 @@ pub fn build(b: *std.Build) void {
         macos_step.dependOn(&b.addInstallFileWithDir(mac_bindings_json, .bin, "libdeterminismo.json").step);
         const mac_bindings_h = b.addRunArtifact(mac_bindings_tool).addOutputFileArg("libdeterminismo.h");
         macos_step.dependOn(&b.addInstallFileWithDir(mac_bindings_h, .bin, "libdeterminismo.h").step);
+
+        const mac_sdk_path = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \t\r\n");
+        const mac_snapshot_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/core/snapshot.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "protocol", .module = b.modules.get("protocol_macos").? },
+                    .{ .name = "os_compat", .module = b.modules.get("os_compat_macos").? },
+                },
+            }),
+            .filters = &.{
+                "a branch of the root",
+                "overlay diffs",
+                "layout_hash",
+                "a chain on disk",
+                "a snapshot's page hashes",
+            },
+        });
+        mac_snapshot_tests.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "System/Library/Frameworks" }) });
+        mac_snapshot_tests.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "usr/include" }) });
+        mac_snapshot_tests.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "usr/lib" }) });
+        mac_snapshot_tests.root_module.linkFramework("Hypervisor", .{});
+        mac_snapshot_tests.root_module.addCSourceFile(.{
+            .file = b.path("src/core/hvf_c.c"),
+            .flags = &.{ "-O2", "-Wall" },
+        });
+        const mac_fd_pass_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/fd_pass.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "os_compat", .module = b.modules.get("os_compat_macos").? },
+                },
+            }),
+        });
+        const macos_test_step = b.step("macos-test", "Run native macOS unit tests (snapshot overlays, fd_pass)");
+        macos_test_step.dependOn(&b.addRunArtifact(mac_snapshot_tests).step);
+        macos_test_step.dependOn(&b.addRunArtifact(mac_fd_pass_tests).step);
     }
 
     // A small Redis client, shared by the examples and the plain workload.
