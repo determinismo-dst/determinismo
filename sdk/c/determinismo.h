@@ -1263,14 +1263,14 @@ static void det_pausing_at(uint32_t edge) {
   if (det_pausing_countdown == 0) {
     det_pausing_countdown = DET_PAUSING_EDGES_PER_LOOK;
     uint64_t stretch = (uint64_t)time(0) / 2 + 1;
-    while (__atomic_test_and_set(&det_pausing_lock, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_test_and_set(&det_pausing_lock, __ATOMIC_ACQUIRE)) {
+      if (det_pausing_stretch != stretch) {
+        det_pausing_stretch = stretch;
+        uint64_t seed = det_random_below_named("thread pausing", 4) == 0 ? (det_random_u64() | 1) : 0;
+        __atomic_store_n(&det_pausing_seed, seed, __ATOMIC_RELAXED);
+      }
+      __atomic_clear(&det_pausing_lock, __ATOMIC_RELEASE);
     }
-    if (det_pausing_stretch != stretch) {
-      det_pausing_stretch = stretch;
-      uint64_t seed = det_random_below_named("thread pausing", 4) == 0 ? (det_random_u64() | 1) : 0;
-      __atomic_store_n(&det_pausing_seed, seed, __ATOMIC_RELAXED);
-    }
-    __atomic_clear(&det_pausing_lock, __ATOMIC_RELEASE);
   }
   det_pausing_countdown--;
   uint64_t seed = __atomic_load_n(&det_pausing_seed, __ATOMIC_RELAXED);

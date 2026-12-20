@@ -26,7 +26,7 @@ const assert = std.debug.assert;
 pub const magic = "DETLINES";
 pub const functions_magic = "DETFUNCS";
 /// Images prepared by an earlier version of this are prepared again (prepare.zig).
-pub const format_version = 3;
+pub const format_version = 4;
 pub const tables_directory = "symbols/.determinismo";
 /// A larger table (a huge C++ server's) is not made: its edges stay numbers.
 pub const table_size_max = 1 << 30;
@@ -61,7 +61,14 @@ pub fn of(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []
         .line = dwarf.section(.debug_line) orelse return null,
         .line_str = dwarf.section(.debug_line_str) orelse "",
         .str = dwarf.section(.debug_str) orelse "",
+        .info = dwarf.section(.debug_info) orelse "",
+        .abbrev = dwarf.section(.debug_abbrev) orelse "",
     };
+    // DWARF 2-4 line headers omit the compile unit's own directory (DW_AT_comp_dir in .debug_info).
+    // Reading only the first DIE of each compile unit maps its DW_AT_stmt_list offset to it cheaply.
+    var comp_dirs: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+    defer comp_dirs.deinit(gpa);
+    comp_dirs_read(gpa, sections, &comp_dirs) catch {};
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(gpa);
     var strings: std.ArrayList(u8) = .empty;
@@ -70,8 +77,9 @@ pub fn of(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []
     var at: usize = 0;
     while (at < sections.line.len) {
         // One unit's line program; one that cannot be read is skipped.
+        const unit_offset: u64 = at;
         var reader: Reader = .{ .bytes = sections.line, .at = at };
-        const unit = unit_read(arena, &reader, sections) catch break;
+        const unit = unit_read(arena, &reader, sections, comp_dirs.get(unit_offset) orelse "") catch break;
         at = unit.end;
         program_run(gpa, &rows, &strings, &offsets, arena, unit, sections.line[unit.program..unit.end]) catch continue;
     }
@@ -121,7 +129,163 @@ pub fn of(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []
     return .{ .name = name, .bytes = bytes };
 }
 
-const Sections = struct { line: []const u8, line_str: []const u8, str: []const u8 };
+const Sections = struct {
+    line: []const u8,
+    line_str: []const u8,
+    str: []const u8,
+    info: []const u8 = "",
+    abbrev: []const u8 = "",
+};
+
+/// Maps each DWARF 2-4 compile unit's DW_AT_stmt_list offset to its DW_AT_comp_dir by inspecting
+/// only the top-level DIE of each unit in .debug_info and jumping directly to the next unit.
+fn comp_dirs_read(
+    gpa: std.mem.Allocator,
+    sections: Sections,
+    comp_dirs: *std.AutoHashMapUnmanaged(u64, []const u8),
+) !void {
+    if (sections.info.len == 0 or sections.abbrev.len == 0) return;
+    var reader: Reader = .{ .bytes = sections.info, .at = 0 };
+    while (reader.at < sections.info.len) {
+        var length: u64 = reader.fixed(u32) catch break;
+        var offset_size: usize = 4;
+        if (length == 0xffff_ffff) {
+            length = reader.fixed(u64) catch break;
+            offset_size = 8;
+        }
+        const cu_len = std.math.cast(usize, length) orelse break;
+        const cu_end = std.math.add(usize, reader.at, cu_len) catch break;
+        if (cu_end > sections.info.len) break;
+        defer reader.at = cu_end;
+
+        const version = reader.fixed(u16) catch continue;
+        if (version < 2 or version > 4) continue; // DWARF 5 carries comp_dir in .debug_line.
+        const abbrev_offset = reader.sized(offset_size) catch continue;
+        const address_size = reader.byte() catch continue;
+        if (abbrev_offset >= sections.abbrev.len) continue;
+
+        const abbrev_code = reader.uleb() catch continue;
+        if (abbrev_code == 0) continue;
+
+        // Locate the matching abbreviation entry in this CU's abbreviation table.
+        var abbrev: Reader = .{ .bytes = sections.abbrev, .at = @intCast(abbrev_offset) };
+        var found = false;
+        while (abbrev.at < sections.abbrev.len) {
+            const code = abbrev.uleb() catch break;
+            if (code == 0) break;
+            _ = abbrev.uleb() catch break; // tag
+            _ = abbrev.byte() catch break; // has_children
+            if (code == abbrev_code) {
+                found = true;
+                break;
+            }
+            while (abbrev.at < sections.abbrev.len) {
+                const attr = abbrev.uleb() catch break;
+                const form = abbrev.uleb() catch break;
+                if (attr == 0 and form == 0) break;
+            }
+        }
+        if (!found) continue;
+
+        var comp_dir: []const u8 = "";
+        var stmt_list: ?u64 = null;
+        while (abbrev.at < sections.abbrev.len and reader.at < cu_end) {
+            const attr = abbrev.uleb() catch break;
+            var form = abbrev.uleb() catch break;
+            if (attr == 0 and form == 0) break;
+            while (form == std.dwarf.FORM.indirect) {
+                form = reader.uleb() catch break;
+            }
+            const value = die_form_read(&reader, sections, offset_size, address_size, version, form) catch break;
+            if (attr == std.dwarf.AT.comp_dir and value.text.len > 0) {
+                comp_dir = value.text;
+            } else if (attr == std.dwarf.AT.stmt_list) {
+                stmt_list = value.number;
+            }
+        }
+        if (stmt_list) |offset| {
+            if (comp_dir.len > 0) {
+                try comp_dirs.put(gpa, offset, comp_dir);
+            }
+        }
+    }
+}
+
+fn die_form_read(
+    reader: *Reader,
+    sections: Sections,
+    offset_size: usize,
+    address_size: u8,
+    version: u16,
+    form: u64,
+) !Value {
+    const FORM = std.dwarf.FORM;
+    return switch (form) {
+        FORM.addr => blk: {
+            try reader.skip(address_size);
+            break :blk .{};
+        },
+        FORM.block1 => blk: {
+            try reader.skip(try reader.byte());
+            break :blk .{};
+        },
+        FORM.block2 => blk: {
+            try reader.skip(try reader.fixed(u16));
+            break :blk .{};
+        },
+        FORM.block4 => blk: {
+            try reader.skip(try reader.fixed(u32));
+            break :blk .{};
+        },
+        FORM.block, FORM.exprloc => blk: {
+            try reader.skip(@intCast(try reader.uleb()));
+            break :blk .{};
+        },
+        FORM.data1 => .{ .number = try reader.byte() },
+        FORM.data2 => .{ .number = try reader.fixed(u16) },
+        FORM.data4 => .{ .number = try reader.fixed(u32) },
+        FORM.data8 => .{ .number = try reader.fixed(u64) },
+        FORM.string => .{ .text = try reader.string() },
+        FORM.strp => .{ .text = string_at(sections.str, try reader.sized(offset_size)) },
+        FORM.line_strp => .{ .text = string_at(sections.line_str, try reader.sized(offset_size)) },
+        FORM.flag => blk: {
+            try reader.skip(1);
+            break :blk .{};
+        },
+        FORM.flag_present => .{},
+        FORM.sdata => blk: {
+            _ = try reader.sleb();
+            break :blk .{};
+        },
+        FORM.udata => .{ .number = try reader.uleb() },
+        FORM.ref1 => blk: {
+            try reader.skip(1);
+            break :blk .{};
+        },
+        FORM.ref2 => blk: {
+            try reader.skip(2);
+            break :blk .{};
+        },
+        FORM.ref4 => blk: {
+            try reader.skip(4);
+            break :blk .{};
+        },
+        FORM.ref8, FORM.ref_sig8 => blk: {
+            try reader.skip(8);
+            break :blk .{};
+        },
+        FORM.ref_udata => blk: {
+            _ = try reader.uleb();
+            break :blk .{};
+        },
+        FORM.ref_addr => blk: {
+            try reader.skip(if (version == 2) address_size else offset_size);
+            break :blk .{};
+        },
+        FORM.sec_offset => .{ .number = try reader.sized(offset_size) },
+        else => error.InvalidDebugInfo,
+    };
+}
 
 /// The functions of a file's DWARF as rows by address: at each address the innermost function
 /// there, as std.debug names an address (Dwarf.getSymbolName: the last of its list whose range
@@ -352,7 +516,7 @@ fn string_at(section: []const u8, offset: u64) []const u8 {
     return std.mem.sliceTo(section[@intCast(offset)..], 0);
 }
 
-fn unit_read(arena: std.mem.Allocator, reader: *Reader, sections: Sections) !Unit {
+fn unit_read(arena: std.mem.Allocator, reader: *Reader, sections: Sections, comp_dir: []const u8) !Unit {
     var length: u64 = try reader.fixed(u32);
     var offset_size: usize = 4;
     if (length == 0xffff_ffff) {
@@ -396,10 +560,13 @@ fn unit_read(arena: std.mem.Allocator, reader: *Reader, sections: Sections) !Uni
         const file_entries = try entries_read(arena, reader, sections, offset_size, directories.items);
         for (file_entries) |entry| try files.append(arena, entry.path);
     } else {
-        try directories.append(arena, ""); // The unit's own directory: in .debug_info.
+        try directories.append(arena, comp_dir);
         while (true) {
-            const directory = try reader.string();
+            var directory = try reader.string();
             if (directory.len == 0) break;
+            if (!std.fs.path.isAbsolute(directory) and comp_dir.len > 0) {
+                directory = try std.fs.path.join(arena, &.{ comp_dir, directory });
+            }
             try directories.append(arena, directory);
         }
         try files.append(arena, ""); // Files are numbered from 1.
@@ -708,4 +875,70 @@ test note_build_id {
     const notes = "\x04\x00\x00\x00\x03\x00\x00\x00\x03\x00\x00\x00GNU\x00\xab\xcd\xef\x00";
     try std.testing.expectEqualSlices(u8, "\xab\xcd\xef", note_build_id(notes).?);
     try std.testing.expectEqual(@as(?[]const u8, null), note_build_id("\x04\x00\x00\x00"));
+}
+
+test "DWARF 4 resolves relative directories against DW_AT_comp_dir" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // .debug_str: "/slatedb/slatedb\x00" at offset 0.
+    const debug_str = "/slatedb/slatedb\x00";
+
+    // .debug_abbrev: code=1, tag=DW_TAG_compile_unit(0x11), children=0,
+    //   (DW_AT_comp_dir=0x1b, DW_FORM_strp=0x0e),
+    //   (DW_AT_stmt_list=0x10, DW_FORM_sec_offset=0x17), (0, 0), 0.
+    const debug_abbrev = [_]u8{ 1, 0x11, 0, 0x1b, 0x0e, 0x10, 0x17, 0, 0, 0 };
+
+    // .debug_info: DWARF 4 32-bit CU header + DIE code=1 + strp(0) + sec_offset(0).
+    // Body length = 2(ver) + 4(abbrev) + 1(addr_size) + 1(code) + 4(strp) + 4(stmt_list) = 16.
+    const debug_info = [_]u8{
+        16, 0, 0, 0, // unit_length
+        4, 0, // version = 4
+        0, 0, 0, 0, // debug_abbrev_offset = 0
+        8, // address_size = 8
+        1, // abbrev_code = 1
+        0, 0, 0, 0, // DW_AT_comp_dir -> offset 0 in .debug_str
+        0, 0, 0, 0, // DW_AT_stmt_list -> offset 0 in .debug_line
+    };
+
+    // .debug_line: DWARF 4 header at offset 0 with dir[1]="src/garbage_collector",
+    //   file[1]=("detach_gc.rs", dir=1), file[2]=("lib.rs", dir=0), file[3]=("abs.rs", dir=2="/abs").
+    const header_body =
+        [_]u8{
+            1, // minimum_instruction_length
+            1, // maximum_operations_per_instruction (DWARF 4)
+            1, // default_is_stmt
+            1, // line_base
+            1, // line_range
+            1, // opcode_base (0 standard opcode lengths)
+        } ++
+        "src/garbage_collector\x00/abs\x00\x00" ++ // include_directories
+        "detach_gc.rs\x00\x01\x00\x00" ++ // file 1: dir 1 (relative)
+        "lib.rs\x00\x00\x00\x00" ++ // file 2: dir 0 (comp_dir)
+        "abs.rs\x00\x02\x00\x00" ++ // file 3: dir 2 (absolute)
+        "\x00";
+    var debug_line: [10 + header_body.len]u8 = undefined;
+    std.mem.writeInt(u32, debug_line[0..4], @intCast(6 + header_body.len), .little);
+    std.mem.writeInt(u16, debug_line[4..6], 4, .little);
+    std.mem.writeInt(u32, debug_line[6..10], @intCast(header_body.len), .little);
+    @memcpy(debug_line[10..], header_body);
+
+    const sections: Sections = .{
+        .line = &debug_line,
+        .line_str = "",
+        .str = debug_str,
+        .info = &debug_info,
+        .abbrev = &debug_abbrev,
+    };
+    var comp_dirs: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+    defer comp_dirs.deinit(std.testing.allocator);
+    try comp_dirs_read(std.testing.allocator, sections, &comp_dirs);
+    try std.testing.expectEqualStrings("/slatedb/slatedb", comp_dirs.get(0).?);
+
+    var reader: Reader = .{ .bytes = &debug_line, .at = 0 };
+    const unit = try unit_read(arena, &reader, sections, comp_dirs.get(0).?);
+    try std.testing.expectEqualStrings("/slatedb/slatedb/src/garbage_collector/detach_gc.rs", unit.files[1]);
+    try std.testing.expectEqualStrings("/slatedb/slatedb/lib.rs", unit.files[2]);
+    try std.testing.expectEqualStrings("/abs/abs.rs", unit.files[3]);
 }
