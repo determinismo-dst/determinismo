@@ -35,7 +35,7 @@
 
 (def interface
   "libdeterminismo.json, as data."
-  (-> (Path/of (string/replace library-path #"\.so$" ".json") (make-array String 0))
+  (-> (Path/of (string/replace library-path #"\.(so|dylib)$" ".json") (make-array String 0))
       Files/readString
       json/read-str))
 

@@ -11,7 +11,7 @@
 //! Its callers are other languages' programs: what they pass is checked rather than asserted
 //! (a JVM aborted by an assertion here loses its stack), refusals are negative results.
 const std = @import("std");
-const linux = std.os.linux;
+const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
 const sdk = @import("determinismo.zig");
 const schema = @import("schema.zig");
 const elle = @import("elle.zig");

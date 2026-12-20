@@ -373,6 +373,36 @@ pub fn build(b: *std.Build) void {
         const signed = sign.addOutputFileArg("determinismo");
         sign.addFileArg(b.path("hvf/vmm/hvf.entitlements"));
         macos_step.dependOn(&b.addInstallBinFile(signed, "determinismo").step);
+        // Host libdeterminismo.dylib + .json + .h beside determinismo for Clojure/jank `--describe` & checks.
+        const mac_library = b.addLibrary(.{
+            .name = "determinismo",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("sdk/zig/ffi.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .pic = true,
+                .sanitize_c = .off,
+                .imports = &.{
+                    .{ .name = "tcp", .module = b.modules.get("tcp_macos").? },
+                    .{ .name = "protocol", .module = b.modules.get("protocol_macos").? },
+                    .{ .name = "os_compat", .module = b.modules.get("os_compat_macos").? },
+                },
+            }),
+        });
+        macos_step.dependOn(&b.addInstallArtifact(mac_library, .{ .dest_dir = .{ .override = .bin } }).step);
+        const mac_bindings_tool = b.addExecutable(.{
+            .name = "det-bindings-mac",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("sdk/zig/bindings.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }),
+        });
+        const mac_bindings_json = b.addRunArtifact(mac_bindings_tool).addOutputFileArg("libdeterminismo.json");
+        macos_step.dependOn(&b.addInstallFileWithDir(mac_bindings_json, .bin, "libdeterminismo.json").step);
+        const mac_bindings_h = b.addRunArtifact(mac_bindings_tool).addOutputFileArg("libdeterminismo.h");
+        macos_step.dependOn(&b.addInstallFileWithDir(mac_bindings_h, .bin, "libdeterminismo.h").step);
     }
 
     // A small Redis client, shared by the examples and the plain workload.

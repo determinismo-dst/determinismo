@@ -57,13 +57,14 @@ pub fn library_variable(buffer: []u8) ![:0]const u8 {
     const size = linux.readlink("/proc/self/exe", &exe_buffer, exe_buffer.len);
     if (linux.errno(size) != .SUCCESS) return error.NoExecutable;
     const exe = exe_buffer[0..size];
+    const lib_ext = if (@import("builtin").os.tag == .macos) "dylib" else "so";
     var kept_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const kept = try std.fmt.bufPrintSentinel(&kept_buffer, "{s}.libdeterminismo.so", .{exe}, 0);
+    const kept = try std.fmt.bufPrintSentinel(&kept_buffer, "{s}.libdeterminismo.{s}", .{ exe, lib_ext }, 0);
     if (linux.errno(linux.access(kept, linux.F_OK)) == .SUCCESS) {
         return std.fmt.bufPrintSentinel(buffer, "DETERMINISMO_LIBRARY={s}", .{kept}, 0);
     }
     const directory = std.fs.path.dirname(exe) orelse return error.NoExecutable;
-    return std.fmt.bufPrintSentinel(buffer, "DETERMINISMO_LIBRARY={s}/libdeterminismo.so", .{directory}, 0);
+    return std.fmt.bufPrintSentinel(buffer, "DETERMINISMO_LIBRARY={s}/libdeterminismo.{s}", .{ directory, lib_ext }, 0);
 }
 
 /// Each check whose records the timeline sent: run, and its assertions emitted at `moment`.

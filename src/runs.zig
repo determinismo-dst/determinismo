@@ -303,7 +303,8 @@ pub fn library_keep(arena: std.mem.Allocator, io: std.Io, explorer: []const u8, 
     // The header too: a jank program compiles against it (program_pack.zig's script includes
     // libdeterminismo.h from beside its library); without it every jank workload run through
     // serve failed ("'libdeterminismo.h' file not found", phoenixNAP run 1901).
-    for ([_][]const u8{ "so", "json", "h" }) |extension| {
+    const lib_ext = if (@import("builtin").os.tag == .macos) "dylib" else "so";
+    for ([_][]const u8{ lib_ext, "json", "h" }) |extension| {
         const kept = try std.fmt.allocPrint(arena, "{s}.libdeterminismo.{s}", .{ explorer, extension });
         cwd.access(io, kept, .{}) catch {
             const source = try std.fmt.allocPrint(arena, "{s}/libdeterminismo.{s}", .{ directory, extension });
