@@ -2,20 +2,24 @@
 //! Passing a file descriptor between processes over a Unix socket (SCM_RIGHTS): a child that
 //! froze a machine hands its memory's memfd to the explorer.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
-const linux = if (@import("builtin").os.tag == .linux) std.os.linux else @import("os_compat");
+const linux = if (builtin.os.tag == .linux) std.os.linux else @import("os_compat");
 
+const is_macos = builtin.os.tag == .macos;
 const scm_rights = 1;
-/// struct cmsghdr (len, level, type) and one int of data, padded to the header's alignment.
-const header_size = @sizeOf(usize) + 2 * @sizeOf(i32);
-const control_size = header_size + @sizeOf(usize);
+/// struct cmsghdr (cmsg_len, cmsg_level, cmsg_type) and one int of data, padded to platform CMSG alignment.
+/// Linux uses size_t cmsg_len (16B header, 8B align -> 24B total); Darwin uses socklen_t/u32 (12B header, 4B align -> 16B total).
+const CmsgLen = if (is_macos) u32 else usize;
+const header_size = @sizeOf(CmsgLen) + 2 * @sizeOf(i32);
+const control_size = if (is_macos) header_size + @sizeOf(i32) else header_size + @sizeOf(usize);
 
 /// Sends `fd` with one byte of data (a message needs some).
 pub fn send(socket: linux.fd_t, fd: linux.fd_t) !void {
     var control: [control_size]u8 align(@alignOf(usize)) = @splat(0);
-    std.mem.writeInt(usize, control[0..@sizeOf(usize)], header_size + @sizeOf(i32), .little);
-    std.mem.writeInt(i32, control[@sizeOf(usize)..][0..4], linux.SOL.SOCKET, .little);
-    std.mem.writeInt(i32, control[@sizeOf(usize) + 4 ..][0..4], scm_rights, .little);
+    std.mem.writeInt(CmsgLen, control[0..@sizeOf(CmsgLen)], header_size + @sizeOf(i32), .little);
+    std.mem.writeInt(i32, control[@sizeOf(CmsgLen)..][0..4], linux.SOL.SOCKET, .little);
+    std.mem.writeInt(i32, control[@sizeOf(CmsgLen) + 4 ..][0..4], scm_rights, .little);
     std.mem.writeInt(i32, control[header_size..][0..4], fd, .little);
     const byte = [1]u8{1};
     var vector = [1]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
@@ -49,11 +53,14 @@ pub fn receive(socket: linux.fd_t) !linux.fd_t {
     const received = linux.recvmsg(socket, &message, linux.MSG.CMSG_CLOEXEC);
     if (linux.errno(received) != .SUCCESS or received != 1) return error.ReceiveFailed;
     if (message.controllen < header_size + @sizeOf(i32)) return error.NoDescriptor;
-    const level = std.mem.readInt(i32, control[@sizeOf(usize)..][0..4], .little);
-    const kind = std.mem.readInt(i32, control[@sizeOf(usize) + 4 ..][0..4], .little);
+    const level = std.mem.readInt(i32, control[@sizeOf(CmsgLen)..][0..4], .little);
+    const kind = std.mem.readInt(i32, control[@sizeOf(CmsgLen) + 4 ..][0..4], .little);
     if (level != linux.SOL.SOCKET or kind != scm_rights) return error.NoDescriptor;
     const fd = std.mem.readInt(i32, control[header_size..][0..4], .little);
     assert(fd >= 0);
+    if (is_macos) {
+        _ = linux.fcntl(fd, linux.F.SETFD, 1); // FD_CLOEXEC
+    }
     return fd;
 }
 
