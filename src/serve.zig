@@ -6727,7 +6727,7 @@ fn notebook_evaluate(
     const serve_url = try print(server, "http://{s}", .{listen_address(server)});
     try environment.put("DETERMINISMO_SERVE", serve_url);
     try environment.put("DETERMINISMO_RUN", try print(server, "{d}", .{run.id}));
-    try environment.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try environment.put("PATH", default_child_path);
     const result = try std.process.run(server.arena, server.io, .{
         .argv = &.{ server.options.bb, script, input },
         .environ_map = &environment,
@@ -7027,7 +7027,7 @@ fn spawn(
     const home = std.c.getenv("HOME");
     const fixed: usize = if (home != null) 4 else 3;
     const environment = try arena.allocSentinel(?[*:0]const u8, extra.len + fixed, null);
-    environment[0] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    environment[0] = "PATH=" ++ default_child_path;
     environment[1] = try std.fmt.allocPrintSentinel(arena, "DETERMINISMO_DATA={s}", .{server.options.data_directory}, 0);
     environment[2] = try runtime_directory_entry(arena);
     if (home) |value| environment[3] = try std.fmt.allocPrintSentinel(arena, "HOME={s}", .{std.mem.span(value)}, 0);
