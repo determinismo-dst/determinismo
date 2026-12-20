@@ -1000,13 +1000,16 @@ fn init_memory_fresh(vm: *VM, memory_size: u64) !void {
     vm.memory_fd_owned = true;
     _ = try syscall(linux.ftruncate(vm.memory_fd, @intCast(memory_size)));
     try vm.init_memory_map(.SHARED, memory_size);
+    if (hvf.enabled) try hvf.vmInit(vm.memory, &vm.hvf_handle);
 }
 
 /// A branch's memory: the snapshot's mapped copy-on-write, or the root's with the snapshot's
-/// differences from it read in (Snapshot.overlay_apply).
+/// differences from it read in (Snapshot.overlay_apply). On macOS HVF, overlay_apply MUST run
+/// before hv_vm_map so every COW-overlaid page is mapped into stage-2 IPA space.
 fn init_memory_snapshot(vm: *VM, snapshot: *const Snapshot) !void {
     try vm.init_memory_private(snapshot.map_fd(), snapshot.memory_size);
     try snapshot.overlay_apply(vm.memory);
+    if (hvf.enabled) try hvf.vmInit(vm.memory, &vm.hvf_handle);
     vm.memory_over_root = snapshot.root or snapshot.base_fd >= 0;
 }
 
@@ -1035,10 +1038,7 @@ fn init_memory_map(vm: *VM, sharing: linux.MAP_TYPE, memory_size: u64) !void {
     if (std.c.getenv("DETERMINISMO_HUGEPAGES")) |value| {
         if (value[0] == '1') _ = linux.madvise(@ptrFromInt(address), memory_size, linux.MADV.HUGEPAGE);
     }
-    if (hvf.enabled) {
-        try hvf.vmInit(vm.memory, &vm.hvf_handle);
-        return;
-    }
+    if (hvf.enabled) return;
     // One mapping, two guest ranges: below the 32-bit hole, and from 4 GiB (GuestMemory).
     const guest = GuestMemory{ .bytes = vm.memory };
     var regions = [_]kvm.UserspaceMemoryRegion{
