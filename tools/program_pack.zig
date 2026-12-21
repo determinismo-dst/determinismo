@@ -32,7 +32,9 @@ const clojure_header =
     \\elif [ ! -f /usr/share/java/clojure.jar ] && command -v clojure >/dev/null 2>&1; then
     \\  classpath=$(clojure -Spath)
     \\fi
-    \\exec java --enable-native-access=ALL-UNNAMED -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xmx160m \
+    \\heap=160m
+    \\[ "${{1:-}}" = check ] && heap=2g
+    \\exec java --enable-native-access=ALL-UNNAMED -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xmx$heap \
     \\  -cp "$0:$classpath" clojure.main -m {s} "$@"
     \\
 ;
