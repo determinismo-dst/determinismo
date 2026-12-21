@@ -46,6 +46,8 @@ const go_action = "det:go";
 const program_override_dir = "/run/det";
 const program_override_part = "/run/det/program.part";
 const program_override_path = "/run/det/program";
+pub const commands_override_path = "/run/det/commands.json";
+const commands_override_part = "/run/det/commands.json.part";
 const program_go_path = "/run/det-program-go";
 pub const hold_path = "/run/det-agent-hold";
 /// `det:frozen <command>`: the command run with the rest of the guest held still (frozen_run),
@@ -384,6 +386,7 @@ const NreplReply = struct {
     ok: bool,
     new_session: ?[]const u8 = null,
     err_text: ?[]const u8 = null,
+    out_text: ?[]const u8 = null,
 };
 
 /// Send one bencoded nREPL message and drain replies until `status` contains `"done"`.
@@ -398,6 +401,7 @@ fn nrepl_exchange(
     var had_err = false;
     var session: ?[]const u8 = null;
     var err_text: ?[]const u8 = null;
+    var out_buf: std.ArrayList(u8) = .empty;
     var chunk: [4096]u8 = undefined;
     while (true) {
         while (true) {
@@ -409,6 +413,11 @@ fn nrepl_exchange(
             rx_start.* = end;
             if (bencode_field_string(reply, "new-session")) |sid| {
                 session = arena.dupe(u8, sid) catch session;
+            }
+            if (bencode_field_string(reply, "out")) |o| {
+                if (out_buf.items.len + o.len <= (1 << 20)) {
+                    out_buf.appendSlice(arena, o) catch {};
+                }
             }
             if (bencode_field_string(reply, "ex") != null or
                 bencode_field_string(reply, "root-ex") != null or
@@ -422,7 +431,12 @@ fn nrepl_exchange(
                 if (err_text == null) err_text = arena.dupe(u8, e) catch null;
             }
             if (bencode_status_has(reply, "done")) {
-                return .{ .ok = !had_err, .new_session = session, .err_text = err_text };
+                return .{
+                    .ok = !had_err,
+                    .new_session = session,
+                    .err_text = err_text,
+                    .out_text = if (out_buf.items.len > 0) out_buf.items else null,
+                };
             }
         }
         // Compact consumed prefix before reading more.
@@ -441,8 +455,47 @@ fn nrepl_exchange(
 
 const ClojureReloadResult = enum { reloaded, no_server, failed };
 
+fn write_atomic_file(part: [:0]const u8, final: [:0]const u8, data: []const u8) bool {
+    _ = linux.mkdir(program_override_dir, 0o755);
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
+    const fd_raw = linux.open(part, flags, 0o644);
+    if (linux.errno(fd_raw) != .SUCCESS) return false;
+    const fd: linux.fd_t = @intCast(fd_raw);
+    var offset: usize = 0;
+    var ok = true;
+    while (offset < data.len) {
+        const w = linux.write(fd, data[offset..].ptr, data.len - offset);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) {
+            ok = false;
+            break;
+        }
+        offset += w;
+    }
+    _ = linux.close(fd);
+    if (ok) {
+        if (linux.errno(linux.rename(part, final)) != .SUCCESS) ok = false;
+    }
+    if (!ok) _ = linux.unlink(part);
+    return ok;
+}
+
+fn read_fd_all(arena: std.mem.Allocator, fd: linux.fd_t, max_bytes: usize) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const want = @min(buf.len, max_bytes - out.items.len);
+        const r = linux.read(fd, &buf, want);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        out.appendSlice(arena, buf[0..r]) catch break;
+    }
+    return out.items;
+}
+
 /// Reload workload `.clj` entries into `node_name`'s standard nREPL server (`127.0.0.1:<port>`)
-/// using standard nREPL `clone` -> `load-file` -> `close` messages inside the node's netns.
+/// using standard nREPL `clone` -> `load-file` -> `eval` (describe scenarios) -> `close` messages
+/// inside the node's netns.
 fn clojure_reload_node(
     arena: std.mem.Allocator,
     node_name: []const u8,
@@ -450,6 +503,7 @@ fn clojure_reload_node(
     port: u16,
     entries: []const CljEntry,
     main_ns: []const u8,
+    desc_out: *?[]const u8,
 ) ClojureReloadResult {
     var net_buf: [64]u8 = undefined;
     const net_path = std.fmt.bufPrintSentinel(&net_buf, "/proc/{d}/ns/net", .{pid}, 0) catch return .failed;
@@ -460,15 +514,24 @@ fn clojure_reload_node(
 
     var err_pipe: [2]linux.fd_t = .{ -1, -1 };
     if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return .failed;
+    var desc_pipe: [2]linux.fd_t = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&desc_pipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        _ = linux.close(err_pipe[0]);
+        _ = linux.close(err_pipe[1]);
+        return .failed;
+    }
 
     const child = linux.fork();
     if (linux.errno(child) != .SUCCESS) {
         _ = linux.close(err_pipe[0]);
         _ = linux.close(err_pipe[1]);
+        _ = linux.close(desc_pipe[0]);
+        _ = linux.close(desc_pipe[1]);
         return .failed;
     }
     if (child == 0) {
         _ = linux.close(err_pipe[0]);
+        _ = linux.close(desc_pipe[0]);
         if (linux.errno(linux.setns(net_fd, linux.CLONE.NEWNET)) != .SUCCESS) linux.exit_group(10);
         const sock_raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
         if (linux.errno(sock_raw) != .SUCCESS) linux.exit_group(11);
@@ -547,17 +610,59 @@ fn clojure_reload_node(
             }
         }
 
-        // 3. Standard nREPL close.
+        // 3. Emit refreshed scenario command list JSON via standard nREPL eval so det-composer
+        //    picks up newly added or removed commands without a restart.
+        var desc_code_buf: [768]u8 = undefined;
+        if (std.fmt.bufPrint(
+            &desc_code_buf,
+            "(do (require 'determinismo.json)" ++
+                " (when-let [v (resolve (symbol \"{s}\" \"program\"))]" ++
+                " (when (map? @v)" ++
+                " (print (determinismo.json/write-str" ++
+                " {{:scenarios (for [s (:scenarios @v)]" ++
+                " {{:name (:name s)" ++
+                " :commands (for [c (:commands s)]" ++
+                " {{:kind (:kind c) :name (:name c) :workload (boolean (:workload c))}})}})}}" ++
+                " true))" ++
+                " (flush))))",
+            .{main_ns},
+        )) |desc_code| {
+            msg.clearRetainingCapacity();
+            if (msg.appendSlice(arena, "d4:code")) |_| {
+                bencode_write_str(&msg, arena, desc_code) catch {};
+                msg.appendSlice(arena, "2:id4:desc2:op4:eval7:session") catch {};
+                bencode_write_str(&msg, arena, sid) catch {};
+                msg.append(arena, 'e') catch {};
+                const desc_res = nrepl_exchange(arena, sock, &rx_buf, &rx_start, msg.items);
+                if (desc_res.ok) {
+                    if (desc_res.out_text) |json_text| {
+                        var off: usize = 0;
+                        while (off < json_text.len) {
+                            const w = linux.write(desc_pipe[1], json_text[off..].ptr, json_text.len - off);
+                            if (linux.errno(w) == .INTR) continue;
+                            if (linux.errno(w) != .SUCCESS or w == 0) break;
+                            off += w;
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+
+        // 4. Standard nREPL close.
         msg.clearRetainingCapacity();
         msg.appendSlice(arena, "d2:id5:close2:op5:close7:session") catch {};
         bencode_write_str(&msg, arena, sid) catch {};
         msg.append(arena, 'e') catch {};
         _ = nrepl_exchange(arena, sock, &rx_buf, &rx_start, msg.items);
         _ = linux.close(sock);
+        _ = linux.close(desc_pipe[1]);
         linux.exit_group(0);
     }
 
     _ = linux.close(err_pipe[1]);
+    _ = linux.close(desc_pipe[1]);
+    const desc_bytes = read_fd_all(arena, desc_pipe[0], 1 << 20);
+    _ = linux.close(desc_pipe[0]);
     var err_buf: [1024]u8 = undefined;
     var err_len: usize = 0;
     while (err_len < err_buf.len) {
@@ -574,7 +679,13 @@ fn clojure_reload_node(
         break;
     }
     const code: u8 = if (linux.W.IFEXITED(@bitCast(status))) linux.W.EXITSTATUS(@bitCast(status)) else 255;
-    if (code == 0) return .reloaded;
+    if (code == 0) {
+        const trimmed = std.mem.trim(u8, desc_bytes, " \t\r\n");
+        if (trimmed.len > 0 and trimmed[0] == '{' and desc_out.* == null) {
+            desc_out.* = trimmed;
+        }
+        return .reloaded;
+    }
     if (code == 2) return .no_server;
     sdk.event("program_reload_error", .{
         .node = node_name,
@@ -603,22 +714,24 @@ fn file_read_all(arena: std.mem.Allocator, path: [:0]const u8, max_bytes: usize)
 }
 
 /// If `/run/det/program` is a packed Clojure program, reload its `.clj` sources into every
-/// running scenario node's standard nREPL server (`load-file`).
-fn clojure_reload_if_packed() struct { ok: bool, reloaded: u32 } {
+/// running scenario node's standard nREPL server (`load-file`), and write the refreshed
+/// scenario commands JSON to `/run/det/commands.json`.
+fn clojure_reload_if_packed() struct { ok: bool, reloaded: u32, packed_clj: bool } {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const bytes = file_read_all(arena, program_override_path, 16 << 20) orelse return .{ .ok = true, .reloaded = 0 };
+    const bytes = file_read_all(arena, program_override_path, 16 << 20) orelse return .{ .ok = true, .reloaded = 0, .packed_clj = false };
     const header = bytes[0..@min(bytes.len, 2048)];
-    const main_ns = clojure_main_ns_parse(header) orelse return .{ .ok = true, .reloaded = 0 };
-    const entries = zip_entries_clj(arena, bytes, main_ns) catch return .{ .ok = false, .reloaded = 0 };
-    if (entries.len == 0) return .{ .ok = false, .reloaded = 0 };
+    const main_ns = clojure_main_ns_parse(header) orelse return .{ .ok = true, .reloaded = 0, .packed_clj = false };
+    const entries = zip_entries_clj(arena, bytes, main_ns) catch return .{ .ok = false, .reloaded = 0, .packed_clj = true };
+    if (entries.len == 0) return .{ .ok = false, .reloaded = 0, .packed_clj = true };
 
-    const system = nodes.system_load(arena) catch return .{ .ok = true, .reloaded = 0 };
+    const system = nodes.system_load(arena) catch return .{ .ok = true, .reloaded = 0, .packed_clj = true };
     var seen: [16][]const u8 = undefined;
     var seen_count: usize = 0;
     var reloaded: u32 = 0;
     var ok = true;
+    var desc_json: ?[]const u8 = null;
     for (system.scenarios) |scenario| {
         const node_name = scenario.node orelse continue;
         var dup = false;
@@ -646,13 +759,65 @@ fn clojure_reload_if_packed() struct { ok: bool, reloaded: u32 } {
             }
             break :blk default_nrepl_port;
         };
-        switch (clojure_reload_node(arena, node_name, pid, port, entries, main_ns)) {
+        switch (clojure_reload_node(arena, node_name, pid, port, entries, main_ns, &desc_json)) {
             .reloaded => reloaded += 1,
             .no_server => {},
             .failed => ok = false,
         }
     }
-    return .{ .ok = ok, .reloaded = reloaded };
+    if (ok) {
+        if (desc_json) |json_text| {
+            _ = write_atomic_file(commands_override_part, commands_override_path, json_text);
+        }
+    }
+    return .{ .ok = ok, .reloaded = reloaded, .packed_clj = true };
+}
+
+/// For native (Zig/etc.) hot-swapped programs in `/run/det/program`, run `--describe` and write
+/// the resulting description JSON to `/run/det/commands.json` so `det-composer` immediately sees
+/// newly added or removed commands (both at `t=0` and mid-timeline).
+fn native_describe_to_file() void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out_pipe: [2]linux.fd_t = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&out_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return;
+    const child = linux.fork();
+    if (linux.errno(child) != .SUCCESS) {
+        _ = linux.close(out_pipe[0]);
+        _ = linux.close(out_pipe[1]);
+        return;
+    }
+    if (child == 0) {
+        _ = linux.close(out_pipe[0]);
+        _ = linux.dup2(out_pipe[1], 1);
+        _ = linux.close(out_pipe[1]);
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(devnull) == .SUCCESS) {
+            _ = linux.dup2(@intCast(devnull), 0);
+            _ = linux.dup2(@intCast(devnull), 2);
+            if (@as(linux.fd_t, @intCast(devnull)) > 2) _ = linux.close(@intCast(devnull));
+        }
+        const argv = [_:null]?[*:0]const u8{ program_override_path.ptr, "--describe", null };
+        const envp = [_:null]?[*:0]const u8{ "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", null };
+        _ = linux.execve(program_override_path, &argv, &envp);
+        linux.exit_group(127);
+    }
+    _ = linux.close(out_pipe[1]);
+    const raw = read_fd_all(arena, out_pipe[0], 4 << 20);
+    _ = linux.close(out_pipe[0]);
+    var status: i32 = 0;
+    while (true) {
+        const w = linux.wait4(@intCast(child), &status, 0, null);
+        if (linux.errno(w) == .INTR) continue;
+        break;
+    }
+    if (!linux.W.IFEXITED(@bitCast(status)) or linux.W.EXITSTATUS(@bitCast(status)) != 0) return;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        _ = write_atomic_file(commands_override_part, commands_override_path, trimmed);
+    }
 }
 
 test clojure_main_ns_parse {
@@ -747,6 +912,7 @@ fn program_put_stream(device: linux.fd_t, begin: []const u8) void {
         const res = clojure_reload_if_packed();
         reloaded = res.reloaded;
         if (!res.ok) ok = false;
+        if (ok and !res.packed_clj) native_describe_to_file();
     }
     sdk.event("program_swapped", .{ .ok = ok, .bytes = total, .reloaded = reloaded });
 }

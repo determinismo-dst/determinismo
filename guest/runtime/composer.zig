@@ -116,6 +116,10 @@ const program_path = "/det/program";
 /// checked before `program_path` on every command spawn so a swap takes effect at `t=0`
 /// OR at any mid-timeline branch point without touching the read-only system erofs disk.
 pub const program_override_path = "/run/det/program";
+/// Refreshed scenario command list JSON written by det-agent alongside `/run/det/program`:
+/// checked by det-composer right after `program_follow_wait` (t=0) and before starting
+/// commands mid-timeline so newly added/removed commands take effect without a restart.
+pub const commands_override_path = "/run/det/commands.json";
 /// FIFO waited on right after `setup_complete` when `det.program_follow=1` is on the cmdline:
 /// ensures `det-agent` finishes writing `/run/det/program` (for derived setup snapshots)
 /// before `det-composer` spawns its first command.
@@ -140,6 +144,9 @@ const Command = struct {
     path: ?[:0]const u8 = null,
     /// A driver of the workload (schema.Command.workload): one of them kept at least.
     workload: bool = false,
+    /// False if removed by a live `--program-follow` hot-swap (slot stays intact for any
+    /// already-running child holding `*const Command`).
+    active: bool = true,
     /// In this timeline's mix (swarm_commands): only kept commands are started.
     kept: bool = true,
     /// How often it is picked among its kind's kept commands (swarm_commands), 1 to 8.
@@ -168,9 +175,19 @@ fn said_before(said: *[commands_max]?*const Command, command: *const Command) bo
     return false; // Full (more commands than commands_max cannot be): said again.
 }
 
+const CommandOverrides = struct {
+    scenarios: []const ScenarioEntry = &.{},
+    const ScenarioEntry = struct {
+        name: []const u8,
+        commands: []const schema.Command = &.{},
+    };
+};
+
 const Composer = struct {
     commands: [commands_max]Command = undefined,
     command_count: u32 = 0,
+    /// Last applied inode of `/run/det/commands.json` (0 = none applied yet).
+    commands_override_ino: u64 = 0,
     running: [running_max]Running = undefined,
     running_count: u32 = 0,
     started_count: u32 = 0,
@@ -191,11 +208,11 @@ const Composer = struct {
     /// by their status.
     composer_kills: u32 = 0,
 
-    /// The kept commands of `kind` (all of them but the drivers the swarm left out).
+    /// The kept active commands of `kind` (all of them but the drivers the swarm left out).
     fn kind_count(composer: *const Composer, kind: Kind) u32 {
         var count: u32 = 0;
         for (composer.commands[0..composer.command_count]) |command| {
-            count += @intFromBool(command.kind == kind and command.kept);
+            count += @intFromBool(command.active and command.kind == kind and command.kept);
         }
         assert(count <= composer.command_count);
         return count;
@@ -210,7 +227,7 @@ const Composer = struct {
         var indices: [commands_max]u32 = undefined;
         var listed: u32 = 0;
         for (composer.commands[0..composer.command_count], 0..) |*command, index| {
-            if (command.kind != kind or !command.kept) continue;
+            if (!command.active or command.kind != kind or !command.kept) continue;
             names[listed] = command.name;
             indices[listed] = @intCast(index);
             listed += 1;
@@ -229,6 +246,134 @@ const Composer = struct {
         unreachable;
     }
 
+    /// Reconcile `composer.commands` against a hot-swapped scenario's command list (`entries`).
+    /// Existing slots stay at stable addresses so any `Running` child holding `*const Command`
+    /// remains valid; removed commands become `active = false, kept = false` and new commands
+    /// append cleanly.
+    fn commands_apply_override(
+        composer: *Composer,
+        arena: std.mem.Allocator,
+        entries: []const schema.Command,
+        after_swarm: bool,
+    ) struct { active: u32, added: u32, removed: u32 } {
+        var seen: [commands_max]bool = @splat(false);
+        var added: u32 = 0;
+        for (entries) |cmd| {
+            if (cmd.kind == .setup) continue;
+            if (composer.node != null and composer.program == null and cmd.path == null) continue;
+            var found_idx: ?usize = null;
+            for (composer.commands[0..composer.command_count], 0..) |*existing, idx| {
+                if (std.mem.eql(u8, existing.name, cmd.name)) {
+                    found_idx = idx;
+                    break;
+                }
+            }
+            if (found_idx) |idx| {
+                seen[idx] = true;
+                const existing = &composer.commands[idx];
+                const was_inactive = !existing.active;
+                existing.kind = cmd.kind;
+                existing.workload = cmd.workload;
+                if (cmd.path) |p| {
+                    existing.path = arena.dupeSentinel(u8, p, 0) catch existing.path;
+                }
+                if (was_inactive) {
+                    existing.active = true;
+                    existing.kept = true;
+                    existing.weight = 1;
+                    added += 1;
+                    if (after_swarm) command_declare(existing);
+                }
+            } else if (composer.command_count < commands_max) {
+                const name = arena.dupeSentinel(u8, cmd.name, 0) catch continue;
+                const path = if (cmd.path) |p| arena.dupeSentinel(u8, p, 0) catch continue else null;
+                const idx = composer.command_count;
+                composer.commands[idx] = .{
+                    .name = name,
+                    .kind = cmd.kind,
+                    .path = path,
+                    .workload = cmd.workload,
+                    .active = true,
+                    .kept = true,
+                    .weight = 1,
+                };
+                seen[idx] = true;
+                composer.command_count += 1;
+                added += 1;
+                if (after_swarm) command_declare(&composer.commands[idx]);
+            }
+        }
+        var removed: u32 = 0;
+        var active: u32 = 0;
+        for (composer.commands[0..composer.command_count], 0..) |*existing, idx| {
+            if (!seen[idx]) {
+                if (existing.active) {
+                    existing.active = false;
+                    existing.kept = false;
+                    removed += 1;
+                }
+            } else if (existing.active) {
+                active += 1;
+            }
+        }
+        // If a mid-timeline swap removed all previously kept drivers while leaving other active
+        // drivers/anytime commands, keep all active drivers/anytime commands so `run_drivers`
+        // never runs out of runnable commands.
+        if (after_swarm and
+            composer.kind_count(.parallel_driver) + composer.kind_count(.serial_driver) + composer.kind_count(.anytime) == 0)
+        {
+            for (composer.commands[0..composer.command_count]) |*existing| {
+                if (!existing.active) continue;
+                if (existing.kind == .parallel_driver or existing.kind == .serial_driver or existing.kind == .anytime) {
+                    existing.kept = true;
+                    existing.weight = 1;
+                }
+            }
+        }
+        return .{ .active = active, .added = added, .removed = removed };
+    }
+
+    /// Check `/run/det/commands.json` (1-syscall inode check) and refresh `composer.commands`
+    /// whenever `det-agent` writes a new description during `--program-follow`.
+    fn commands_refresh(composer: *Composer, arena: std.mem.Allocator, after_swarm: bool) void {
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, commands_override_path, 0, .{ .INO = true }, &st)) != .SUCCESS) return;
+        if (st.ino == composer.commands_override_ino) return;
+        composer.commands_override_ino = st.ino;
+
+        const fd_raw = linux.open(commands_override_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(fd_raw) != .SUCCESS) return;
+        const fd: linux.fd_t = @intCast(fd_raw);
+        defer _ = linux.close(fd);
+
+        var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        var raw: std.ArrayList(u8) = .empty;
+        var buf: [4096]u8 = undefined;
+        while (raw.items.len < (4 << 20)) {
+            const r = linux.read(fd, &buf, buf.len);
+            if (linux.errno(r) == .INTR) continue;
+            if (linux.errno(r) != .SUCCESS or r == 0) break;
+            raw.appendSlice(scratch, buf[0..r]) catch return;
+        }
+        if (raw.items.len == 0) return;
+
+        const parsed = std.json.parseFromSlice(CommandOverrides, scratch, raw.items, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        for (parsed.value.scenarios) |entry| {
+            if (!std.mem.eql(u8, entry.name, composer.scenario)) continue;
+            const res = composer.commands_apply_override(arena, entry.commands, after_swarm);
+            sdk.event("commands_refreshed", .{
+                .total = res.active,
+                .added = res.added,
+                .removed = res.removed,
+            });
+            return;
+        }
+    }
+
     /// Swarm testing over the drivers (docs/SWARM.md, part 2): each parallel, serial and anytime
     /// driver kept in this timeline by a named decision ("composer.swarm <name>"), with a keep
     /// probability drawn per timeline ("composer.swarm_p", one to seven eighths); one of the
@@ -245,6 +390,7 @@ const Composer = struct {
         var swarmable: u32 = 0;
         var drivers: u32 = 0;
         for (composer.commands[0..composer.command_count]) |command| {
+            if (!command.active) continue;
             const kept_by_swarm = command.kind == .parallel_driver or command.kind == .serial_driver or command.kind == .anytime;
             workload_marked = workload_marked or (kept_by_swarm and command.workload);
             swarmable += @intFromBool(kept_by_swarm);
@@ -258,6 +404,7 @@ const Composer = struct {
         // nothing.
         if (!workload_marked and swarmable <= 4) {
             for (composer.commands[0..composer.command_count]) |*command| {
+                if (!command.active) continue;
                 if (command.kind != .parallel_driver and command.kind != .serial_driver and command.kind != .anytime) continue;
                 var label_buffer: [96]u8 = undefined;
                 const label = std.fmt.bufPrint(&label_buffer, "composer.weight {s}", .{command.name}) catch "composer.weight";
@@ -272,6 +419,7 @@ const Composer = struct {
         var needed: u32 = 0;
         var needed_kept: u32 = 0;
         for (composer.commands[0..composer.command_count]) |*command| {
+            if (!command.active) continue;
             const driver = command.kind == .parallel_driver or command.kind == .serial_driver;
             if (!driver and command.kind != .anytime) continue;
             var label_buffer: [96]u8 = undefined;
@@ -286,6 +434,7 @@ const Composer = struct {
         if (needed > 0 and needed_kept == 0) {
             var pick_index = sdk.random_below_named("composer.swarm_one", needed);
             for (composer.commands[0..composer.command_count]) |*command| {
+                if (!command.active) continue;
                 const counts = rescue_counts(command.kind, command.workload, workload_marked, drivers);
                 if (!counts) continue;
                 if (pick_index == 0) command.kept = true;
@@ -293,6 +442,7 @@ const Composer = struct {
             }
         }
         for (composer.commands[0..composer.command_count]) |command| {
+            if (!command.active) continue;
             if (!command.kept) sdk.event("command_left_out", .{ .name = command.name, .kept_eighths = eighths });
         }
     }
@@ -318,7 +468,7 @@ const Composer = struct {
 
     fn find(composer: *const Composer, name: []const u8) ?*const Command {
         for (composer.commands[0..composer.command_count]) |*command| {
-            if (std.mem.eql(u8, command.name, name)) return command;
+            if (command.active and std.mem.eql(u8, command.name, name)) return command;
         }
         return null;
     }
@@ -499,7 +649,10 @@ pub fn main(init: std.process.Init) !void {
         const follow_program = program_follow_mode();
         if (follow_program) program_follow_prepare();
         sdk.setup_complete(.{ .scenario = composer.scenario });
-        if (follow_program) program_follow_wait();
+        if (follow_program) {
+            program_follow_wait();
+            composer.commands_refresh(arena, false);
+        }
         // The fast VM's dev mode (det.dev=1): the developer works in the machine as set up; a
         // timeline starts only from a snapshot of it (det:explore-here), which says so here.
         if (dev_mode()) dev_wait();
@@ -545,11 +698,13 @@ pub fn main(init: std.process.Init) !void {
     } else if (singleton_timeline) {
         length_end_ns = run_singleton(&composer);
     } else {
-        length_end_ns = run_drivers(&composer, drive_start_ns, scenario.drive_ms_max orelse drive_max_default_ms(), scenario.parallel_max);
+        length_end_ns = run_drivers(&composer, arena, drive_start_ns, scenario.drive_ms_max orelse drive_max_default_ms(), scenario.parallel_max);
         while (drive_again(drive_start_ns)) {
-            length_end_ns = run_drivers(&composer, drive_start_ns, scenario.drive_ms_max orelse drive_max_default_ms(), scenario.parallel_max);
+            length_end_ns = run_drivers(&composer, arena, drive_start_ns, scenario.drive_ms_max orelse drive_max_default_ms(), scenario.parallel_max);
         }
     }
+    // Refresh commands once more so a mid-timeline swap adding/changing an ending command takes effect.
+    composer.commands_refresh(arena, true);
     // The ending, as Antithesis's: an eventually command kills every command still running
     // (and the faults stop); a finally one waits for them to end on their own, and runs only
     // if every command ran to completion; or neither.
@@ -785,8 +940,19 @@ fn starts_draw() u64 {
     return low + sdk.random_below_named("composer.starts", low);
 }
 
+fn active_driver_kinds(composer: *const Composer, buffer: *[3]Kind) []Kind {
+    var count: usize = 0;
+    for ([_]Kind{ .parallel_driver, .serial_driver, .anytime }) |kind| {
+        if (composer.kind_count(kind) > 0) {
+            buffer[count] = kind;
+            count += 1;
+        }
+    }
+    return buffer[0..count];
+}
+
 /// Returns when the timeline's length ends, when it has one (--timeline, drive_ms_max).
-fn run_drivers(composer: *Composer, drive_start_ns: u64, drive_ms_max: ?u32, parallel_max: ?u32) ?u64 {
+fn run_drivers(composer: *Composer, arena: std.mem.Allocator, drive_start_ns: u64, drive_ms_max: ?u32, parallel_max: ?u32) ?u64 {
     const timeline_ns = timeline_length_ns() orelse drive_drawn_ns(drive_ms_max);
     const starts = if (timeline_ns == null) starts_draw() else 0;
     const log2_max = if (parallel_max) |most| @min(parallelism_log2_max, std.math.log2_int(u32, @max(most, 1))) else parallelism_log2_max;
@@ -797,13 +963,7 @@ fn run_drivers(composer: *Composer, drive_start_ns: u64, drive_ms_max: ?u32, par
     var load: Load = .{ .parallelism = parallelism, .log2_max = log2_max, .until_ns = if (swarm_off()) std.math.maxInt(u64) else now_ns() };
     assert(starts <= starts_max);
     var kinds_buffer: [3]Kind = undefined;
-    var kinds: []Kind = kinds_buffer[0..0];
-    for ([_]Kind{ .parallel_driver, .serial_driver, .anytime }) |kind| {
-        if (composer.kind_count(kind) > 0) {
-            kinds_buffer[kinds.len] = kind;
-            kinds = kinds_buffer[0 .. kinds.len + 1];
-        }
-    }
+    var kinds = active_driver_kinds(composer, &kinds_buffer);
     assert(kinds.len > 0);
     if (timeline_ns) |length_ns| {
         // Each start's wait for a slot bounded by the timeline's end: a driver that never ends
@@ -812,6 +972,9 @@ fn run_drivers(composer: *Composer, drive_start_ns: u64, drive_ms_max: ?u32, par
         const end_ns = now_ns() + length_ns;
         while (now_ns() < end_ns) {
             if (!load.next(end_ns)) continue;
+            composer.commands_refresh(arena, true);
+            kinds = active_driver_kinds(composer, &kinds_buffer);
+            if (kinds.len == 0) break;
             _ = driver_start_by(composer, kinds, load.parallelism, end_ns, end_ns);
         }
         return end_ns;
@@ -835,6 +998,9 @@ fn run_drivers(composer: *Composer, drive_start_ns: u64, drive_ms_max: ?u32, par
                 sdk.event("drivers_stopped", .{ .started = started, .starts = starts });
                 break;
             };
+            composer.commands_refresh(arena, true);
+            kinds = active_driver_kinds(composer, &kinds_buffer);
+            if (kinds.len == 0) break;
             // Its slot waited for until the stop at most: a start that waited past it for the
             // only slot began after the stop (CE5's other path, the Lean replica of determinismo:
             // a 400 s driver held it, the next started at 400 s of a 300 s stop). Those running
@@ -1408,13 +1574,61 @@ const commands_log = "/run/det/commands.log";
 /// Antithesis's "The Antithesis Fault Injector was started", for scenarios with faults.
 const faults_property = "the fault injector started";
 
+fn command_declare(command: *const Command) void {
+    var buffer: [256]u8 = undefined;
+    sdk.declare("reachable", command_property(&buffer, "started", command.name));
+    sdk.declare("reachable", command_property(&buffer, "completed", command.name));
+}
+
 fn commands_declare(composer: *const Composer) void {
     if (composer.faults) sdk.declare("reachable", faults_property);
     for (composer.commands[0..composer.command_count]) |*command| {
-        var buffer: [256]u8 = undefined;
-        sdk.declare("reachable", command_property(&buffer, "started", command.name));
-        sdk.declare("reachable", command_property(&buffer, "completed", command.name));
+        if (!command.active) continue;
+        command_declare(command);
     }
+}
+
+test "commands_apply_override adds removes and reactivates without moving slots" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var composer: Composer = .{ .scenario = "append" };
+    composer.commands[0] = .{ .name = "txn", .kind = .parallel_driver };
+    composer.commands[1] = .{ .name = "old_check", .kind = .anytime };
+    composer.command_count = 2;
+    const old_ptr: *const Command = &composer.commands[1];
+
+    // Hot-swap removes old_check and adds brand_new_check (mid-timeline: after_swarm=true).
+    const r1 = composer.commands_apply_override(arena, &.{
+        .{ .kind = .setup, .name = "ready" },
+        .{ .kind = .parallel_driver, .name = "txn" },
+        .{ .kind = .anytime, .name = "brand_new_check" },
+    }, true);
+    try std.testing.expectEqual(@as(u32, 2), r1.active);
+    try std.testing.expectEqual(@as(u32, 1), r1.added);
+    try std.testing.expectEqual(@as(u32, 1), r1.removed);
+    try std.testing.expectEqual(@as(u32, 3), composer.command_count);
+    // Removed slot stays at its exact address so any Running child remains valid.
+    try std.testing.expectEqual(old_ptr, &composer.commands[1]);
+    try std.testing.expect(!composer.commands[1].active);
+    try std.testing.expect(!composer.commands[1].kept);
+    try std.testing.expect(composer.find("old_check") == null);
+    try std.testing.expect(composer.find("brand_new_check") != null);
+    try std.testing.expectEqual(@as(u32, 1), composer.kind_count(.anytime));
+
+    // Re-adding old_check reuses slot 1 without duplicating it.
+    const r2 = composer.commands_apply_override(arena, &.{
+        .{ .kind = .parallel_driver, .name = "txn" },
+        .{ .kind = .anytime, .name = "old_check" },
+        .{ .kind = .anytime, .name = "brand_new_check" },
+    }, true);
+    try std.testing.expectEqual(@as(u32, 3), r2.active);
+    try std.testing.expectEqual(@as(u32, 1), r2.added);
+    try std.testing.expectEqual(@as(u32, 0), r2.removed);
+    try std.testing.expectEqual(@as(u32, 3), composer.command_count);
+    try std.testing.expect(composer.commands[1].active);
+    try std.testing.expectEqual(@as(u32, 2), composer.kind_count(.anytime));
 }
 
 /// Antithesis's "Invalid commands found", for test templates: a file named as a command
