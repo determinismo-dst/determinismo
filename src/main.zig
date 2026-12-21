@@ -3926,7 +3926,7 @@ const ProgramFollow = struct {
         };
     }
 
-    fn refresh(pf: *ProgramFollow, arena: std.mem.Allocator, vm: *VM, options: *const VM.Options) void {
+    fn refresh(pf: *ProgramFollow, arena: std.mem.Allocator, vm: *VM, options: *const VM.Options, tree_state: ?*TreeState) void {
         const cwd = std.Io.Dir.cwd();
         const bytes = cwd.readFileAlloc(pf.io, pf.watch_path, std.heap.page_allocator, .unlimited) catch return;
         if (bytes.len == 0) {
@@ -3952,6 +3952,13 @@ const ProgramFollow = struct {
             say("[determinismo] program-follow: swap snapshot failed ({s}); staying on previous\n", .{@errorName(err)});
             return;
         };
+        const prev = pf.active_snapshot;
+        if (tree_state) |state| {
+            queue_use(arena, state, swapped) catch {};
+            if (prev != pf.base_snapshot) node_served(state, prev);
+        } else if (prev != pf.base_snapshot) {
+            node_free(prev, pf.base_snapshot);
+        }
         pf.active_snapshot = swapped;
         pf.active_program = kept;
         pf.active_bytes = kept_bytes;
@@ -4014,7 +4021,7 @@ fn explore_branches(context: Context, vm: *VM, options: *VM.Options, branches: B
         if (held != null) if (timeline_admission) |admitted| @atomicStore(u64, admitted, 1, .monotonic);
         // Flat exploration with --program-follow: check watch_path before launching this branch.
         if (branches.plan == null and exploration.replay == null) if (branches.program_follow) |pf| {
-            pf.refresh(context.arena, vm, options);
+            pf.refresh(context.arena, vm, options, null);
             place.snapshot = pf.active_snapshot;
             place.program = pf.active_program;
             place.parent_program = pf.active_program;
@@ -4900,8 +4907,12 @@ fn explore_tree(
             // snapshot (0ms per-branch overhead); mid-timeline branches stream the new binary
             // on restore whenever active_program differs from place.parent_program.
             if (branches.program_follow) |pf| {
-                pf.refresh(arena, vm, options);
+                pf.refresh(arena, vm, options, &state);
                 if (place.path.len == 0) {
+                    if (pf.active_snapshot != place.snapshot) {
+                        node_served(&state, place.snapshot);
+                        try queue_use(arena, &state, pf.active_snapshot);
+                    }
                     place.snapshot = pf.active_snapshot;
                     place.program = pf.active_program;
                     place.parent_program = pf.active_program;
@@ -4979,6 +4990,9 @@ fn explore_tree(
             if (state.queue_head < state.queue.items.len) continue;
         }
         break;
+    }
+    if (branches.program_follow) |pf| {
+        if (pf.active_snapshot != branches.snapshot) node_served(&state, pf.active_snapshot);
     }
     for (state.queue.items[state.queue_head..]) |entry| node_free(entry.snapshot, branches.snapshot);
     for (batch.plan.items) |entry| node_free(entry.snapshot, branches.snapshot);
@@ -7137,6 +7151,9 @@ fn tree_judge_begin(
     memory_forget(state, &random);
     const counts = Counts{ .reached = &reached, .visits = &state.visits };
     const plugin = exploration.strategy;
+    // Refresh a followed strategy plugin before tree_returns so coordinator returns pick up
+    // PUT /strategies/<name> uploads alongside the workers (explore_branches refreshes workers).
+    if (plugin) |strategy| _ = try strategy.refresh(arena);
     // A plugin is offered the archive's best cells beside the generation's timelines, and the
     // explorer fills around its returns with its own rule, the archive included (without it, a
     // plugin arm returned only to the frontier: the rarity plugin's chosen timelines failed a
@@ -7245,8 +7262,13 @@ fn tree_judge_begin(
             .back = back,
             .parent = parent,
             // Its start snapshot is gone (an earlier generation's), or was never made (a resumed
-            // run's recorded timeline): replayed along its path.
-            .chain_from = if ((earlier or parent.snapshot == state.setup) and parent.path.len > 0) state.setup else null,
+            // run's recorded timeline — including root timelines that ran with a --program-follow
+            // swap): replayed along its path (or swapped from setup for root).
+            .chain_from = if ((earlier or parent.snapshot == state.setup) and
+                (parent.path.len > 0 or node_core.program_follow_active(options)))
+                state.setup
+            else
+                null,
             .tape_directory = branches.arguments.tape_directory,
             .before_holders = before_holders,
             .holders_gone = holders_gone,

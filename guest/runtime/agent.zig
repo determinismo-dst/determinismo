@@ -633,7 +633,11 @@ fn clojure_reload_if_packed() struct { ok: bool, reloaded: u32 } {
             seen[seen_count] = node_name;
             seen_count += 1;
         }
-        const pid = nodes.pid_read(node_name) orelse continue;
+        const pid = nodes.pid_read(node_name) orelse {
+            sdk.event("program_reload_error", .{ .node = node_name, .reason = "node_down" });
+            ok = false;
+            continue;
+        };
         const port: u16 = blk: {
             if (system.node(node_name)) |node| {
                 if (node.ready) |ready| {

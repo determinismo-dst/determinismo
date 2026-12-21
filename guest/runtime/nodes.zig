@@ -1898,9 +1898,10 @@ fn host_settings() void {
 
 fn layer_unmount(paths: *const Paths) !void {
     // Unmount overlay root first (falling back to lazy detach if an external reader still pins
-    // it after the node's cgroup is empty), then unmount the underlying ext4 layer cleanly.
-    // Only remove `paths.mounted` once the layer is actually unmounted so a failed unmount
-    // leaves `root_prepare` aware that the layer is still mounted.
+    // it after the node's cgroup is empty), then unmount the underlying ext4 layer (likewise
+    // falling back to lazy detach if a detached overlayfs superblock still pins it so a
+    // shut-down ext4 layer never permanently wedges root_prepare; layer_mount's device_free_wait
+    // waits for the block device before fsck + remount).
     for (0..unmount_attempts_max) |_| {
         const result = linux.umount2(paths.root, 0);
         if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) break;
@@ -1915,7 +1916,12 @@ fn layer_unmount(paths: *const Paths) !void {
         const result = linux.umount2(paths.layer, 0);
         if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) break;
         sleep_ns(poll_interval_ns);
-    } else return error.UnmountFailed;
+    } else {
+        const detached = linux.umount2(paths.layer, linux.MNT.DETACH);
+        if (linux.errno(detached) != .SUCCESS and linux.errno(detached) != .INVAL) {
+            return error.UnmountFailed;
+        }
+    }
     _ = linux.unlink(paths.mounted);
 }
 

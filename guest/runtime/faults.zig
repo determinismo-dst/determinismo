@@ -2213,6 +2213,13 @@ fn node_start(system: *const schema.System, applied: *const Applied) bool {
         const skipped = err == error.NoPods or err == error.PodsSpared or err == error.OnePod or err == error.ThreadPending or
             err == error.SkewApart or err == error.SyscallErrorElsewhere;
         sdk.event(if (skipped) "fault_skipped" else "fault_failed", .{ .node = applied.node, .err = @errorName(err) });
+        // If a crash or wipe already killed the node before failing (e.g. UnmountFailed),
+        // record the fault slot so node_end (or faults_stop) still restarts it instead of
+        // abandoning the node permanently dead.
+        if ((applied.kind == .crash or applied.kind == .wipe) and nodes.pid_read(applied.node) == null) {
+            slot.* = fault;
+            unlist_maybe(system, applied.node);
+        }
         return false;
     };
     slot.* = fault;
@@ -2245,12 +2252,12 @@ fn node_end(system: *const schema.System, slot: *?NodeFault) void {
         .sync_stall => durable_disarm(name, .stall),
         .durable_crash => {
             const index = node_index_of(system, name) orelse return;
-            durable_lock_take();
+            durable_lock_take(index);
             durable_active[index] = false;
             durable_disarm(name, .crash_before);
             const crashed = durable_crashed[index];
             durable_crashed[index] = false;
-            durable_lock.unlock();
+            durable_locks[index].unlock();
             // Crashed at a durability point meanwhile: it starts again, as after a crash.
             if (crashed) {
                 if (system.node(name)) |node| readdress_maybe(system, node);
@@ -3180,7 +3187,7 @@ comptime {
 
 /// The listener crashes nodes while the main loop ends their faults: under this lock, a crash
 /// comes only while the node's fault lasts, and its end sees whether one came.
-var durable_lock: std.atomic.Mutex = .unlocked;
+var durable_locks: [schema.nodes_max]std.atomic.Mutex = @splat(.unlocked);
 /// The node's durable_crash fault lasts.
 var durable_active: [schema.nodes_max]bool = @splat(false);
 /// Each armed durable_crash's partial persistence (Applied.partial), for its crash at a point.
@@ -3207,8 +3214,8 @@ fn node_cgroup(name: []const u8) !u64 {
     return stat.ino;
 }
 
-fn durable_lock_take() void {
-    while (!durable_lock.tryLock()) {
+fn durable_lock_take(index: usize) void {
+    while (!durable_locks[index].tryLock()) {
         const pause: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -3241,16 +3248,27 @@ fn durable_arm(applied: *const Applied) !void {
     };
     const length = @min(applied.node.len, arm.node.len - 1);
     @memcpy(arm.node[0..length], applied.node[0..length]);
+    var armed_index: ?usize = null;
     if (applied.kind == .durable_crash) {
         const system = system_active orelse return error.NoSystem;
         const index = node_index_of(system, applied.node) orelse return error.UnknownNode;
-        durable_lock_take();
-        defer durable_lock.unlock();
+        durable_lock_take(index);
+        defer durable_locks[index].unlock();
         durable_active[index] = true;
+        durable_crashed[index] = false;
         durable_partial[index] = partial_for(system, applied.node, applied);
+        armed_index = index;
     }
     const armed = linux.ioctl(module_device, ioctl_durability_arm, @intFromPtr(&arm));
-    if (linux.errno(armed) != .SUCCESS) return error.ArmFailed;
+    if (linux.errno(armed) != .SUCCESS) {
+        if (armed_index) |index| {
+            durable_lock_take(index);
+            durable_active[index] = false;
+            durable_crashed[index] = false;
+            durable_locks[index].unlock();
+        }
+        return error.ArmFailed;
+    }
 }
 
 /// The node's crash arm disarmed (its crash asked for), a sync_stall's left as it is.
@@ -3306,8 +3324,8 @@ fn durable_listen() void {
             const cgroup = node_cgroup(node.name) catch continue;
             if (cgroup == request.cgroup) break .{ node.name, index };
         } else continue;
-        durable_lock_take();
-        defer durable_lock.unlock();
+        durable_lock_take(node[1]);
+        defer durable_locks[node[1]].unlock();
         if (!durable_active[node[1]]) continue; // Its fault ended: disarmed, nothing parked.
         // Crashed already during this fault (two of its threads were parked at durability
         // points): it is down until the fault's end starts it again.
