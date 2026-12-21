@@ -165,6 +165,8 @@ pub fn sink_path(buffer: []u8, name: []const u8, filtered: bool) ![]const u8 {
 const poll_interval_ns = 10 * std.time.ns_per_ms;
 
 const stop_attempts_max = 3000;
+/// Bounded below faults.zig's 30 s stall watchdog so a busy mount never stalls det-faults.
+const unmount_attempts_max = 500;
 const freeze_attempts_max = 100; // 1 s of virtual time.
 const link_attempts_max = 500;
 
@@ -631,7 +633,7 @@ pub fn upgrade(arena: std.mem.Allocator, system: *const schema.System, node: *co
 const upgrade_grace_ns = 3 * std.time.ns_per_s;
 
 fn unmount_retrying(path: [:0]const u8) !void {
-    for (0..stop_attempts_max) |_| {
+    for (0..unmount_attempts_max) |_| {
         const result = linux.umount2(path, 0);
         if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) return;
         sleep_ns(poll_interval_ns); // Busy until the killed processes are reaped.
@@ -1895,14 +1897,26 @@ fn host_settings() void {
 }
 
 fn layer_unmount(paths: *const Paths) !void {
-    _ = linux.unlink(paths.mounted);
-    for ([_][:0]const u8{ paths.root, paths.layer }) |path| {
-        for (0..stop_attempts_max) |_| {
-            const result = linux.umount2(path, 0);
-            if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) break;
-            sleep_ns(poll_interval_ns); // Busy until the killed processes are reaped.
-        } else return error.UnmountFailed;
+    // Unmount overlay root first (falling back to lazy detach if an external reader still pins
+    // it after the node's cgroup is empty), then unmount the underlying ext4 layer cleanly.
+    // Only remove `paths.mounted` once the layer is actually unmounted so a failed unmount
+    // leaves `root_prepare` aware that the layer is still mounted.
+    for (0..unmount_attempts_max) |_| {
+        const result = linux.umount2(paths.root, 0);
+        if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) break;
+        sleep_ns(poll_interval_ns); // Busy until the killed processes are reaped.
+    } else {
+        const detached = linux.umount2(paths.root, linux.MNT.DETACH);
+        if (linux.errno(detached) != .SUCCESS and linux.errno(detached) != .INVAL) {
+            return error.UnmountFailed;
+        }
     }
+    for (0..unmount_attempts_max) |_| {
+        const result = linux.umount2(paths.layer, 0);
+        if (linux.errno(result) == .SUCCESS or linux.errno(result) == .INVAL) break;
+        sleep_ns(poll_interval_ns);
+    } else return error.UnmountFailed;
+    _ = linux.unlink(paths.mounted);
 }
 
 /// The empty ext4 filesystem of the initramfs, written as a sparse image of `durable_size`.

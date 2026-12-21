@@ -3324,6 +3324,9 @@ fn durable_listen() void {
         // Disarmed once the freeze is asked for: the parked process goes on into it.
         nodes.crash_with(node[0], durable_disarm_crash, durable_partial[node[1]]) catch |err| {
             sdk.event("fault_failed", .{ .node = node[0], .err = @errorName(err) });
+            // If crash_with already killed the node before failing (e.g. UnmountFailed),
+            // still mark it crashed so the fault's end restarts it instead of leaving it dead.
+            if (nodes.pid_read(node[0]) == null) durable_crashed[node[1]] = true;
             continue;
         };
         durable_crashed[node[1]] = true;
