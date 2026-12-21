@@ -1481,6 +1481,7 @@ fn route(server: *Server, request: Request, out: *std.Io.Writer) !u16 {
     var parts = std.mem.tokenizeScalar(u8, path, '/');
     const first = parts.next() orelse return error.NotFound;
     if (eql(u8, first, "strategies")) return strategies_route(server, parts.next(), request, out);
+    if (eql(u8, first, "programs")) return programs_route(server, parts.next(), request, out);
     if (eql(u8, first, "sessions")) return sessions_route(server, &parts, request, out);
     if (eql(u8, first, "machines")) return machines_route(server, &parts, request, out);
     if (eql(u8, first, "build") and eql(u8, request.method, "GET")) return build_show(server, out);
@@ -1795,6 +1796,11 @@ pub const RunRequest = struct {
     /// each tape saying the bytes it ran with (explore --strategy-follow, strategies.zig).
     /// Otherwise the bytes uploaded when it started, all run long.
     strategy_follow: bool = false,
+    /// Its test program followed (`explore --program-follow`): rebuilding the host path or
+    /// uploading a new binary to `PUT /programs/<name>` hot-swaps `/run/det/program` for
+    /// subsequent root AND mid-timeline branches without rebooting setup. Each tape records
+    /// the exact kept binary path for bit-for-bit deterministic replay.
+    program_follow: bool = false,
     /// Timelines (at most, with a time budget).
     branches: ?u32 = null,
     /// Explore until then: "90s", "10m", "2h".
@@ -2173,7 +2179,8 @@ fn run_start(server: *Server, asked_as_given: RunRequest, out: *std.Io.Writer) !
     // is its session's run's, kept already.
     if (asked.program) |path| if (asked.from_snapshot == null) {
         if (asked.program_asked == null) asked.program_asked = path;
-        asked.program = try artifact_keep(server, asked.program_asked.?);
+        const resolved = try program_path_resolve(server, asked.program_asked.?);
+        asked.program = try artifact_keep(server, resolved);
     };
     // Its injectors kept by content too (an upload's by its name): replays boot the same disk.
     if (asked.injectors) |given| {
@@ -2293,6 +2300,10 @@ fn explore_arguments(
         try argv.appendSlice(server.arena, &.{ "--strategy", command });
         if (asked.strategy_follow) try argv.append(server.arena, "--strategy-follow");
     }
+    if (asked.program_follow) if (asked.program_asked) |asked_path| {
+        const watch_path = try program_path_resolve(server, asked_path);
+        try argv.appendSlice(server.arena, &.{ "--program-follow-path", watch_path });
+    };
     if (asked.jobs) |jobs| {
         try argv.appendSlice(server.arena, &.{ "--jobs", try print(server, "{d}", .{jobs}) });
     }
@@ -5484,6 +5495,72 @@ fn strategies_route(
     return 201;
 }
 
+/// Test program binaries uploaded to this server (`PUT /programs/<name>`, raw executable body
+/// or `?encoding=base64`; `GET /programs` lists them). A run names one as `@<name>` in
+/// `program`, and with `program_follow: true` a new upload hot-swaps `/run/det/program`
+/// into subsequent root and mid-timeline branches without restarting the run.
+fn programs_route(
+    server: *Server,
+    name: ?[]const u8,
+    request: Request,
+    out: *std.Io.Writer,
+) !u16 {
+    const eql = std.mem.eql;
+    const directory = try std.fs.path.join(server.arena, &.{
+        server.options.data_directory, "programs",
+    });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(server.io, directory);
+    const given = name orelse {
+        if (!eql(u8, request.method, "GET")) return error.NotFound;
+        var dir = try cwd.openDir(server.io, directory, .{ .iterate = true });
+        defer dir.close(server.io);
+        var iterator = dir.iterate();
+        try out.writeAll("[");
+        var count: u32 = 0;
+        while (try iterator.next(server.io)) |entry| {
+            if (count > 0) try out.writeAll(",");
+            try out.print("{f}", .{std.json.fmt(entry.name, .{})});
+            count += 1;
+        }
+        try out.writeAll("]\n");
+        return 200;
+    };
+    if (!eql(u8, request.method, "PUT")) return error.NotFound;
+    if (!strategy_name_valid(given) or request.body.len == 0) return error.BadRequest;
+    const base64 = if (query_value(server.query_string, "encoding")) |encoding|
+        if (eql(u8, encoding, "base64")) true else return error.BadRequest
+    else
+        false;
+    const bytes = if (base64) try base64_decoded(server.arena, request.body) else request.body;
+    if (bytes.len == 0) return error.BadRequest;
+    const path = try std.fs.path.join(server.arena, &.{ directory, given });
+    const staging = try std.fmt.allocPrint(server.arena, "{s}.staging-{d}-{d}", .{ path, linux.getpid(), linux.gettid() });
+    try cwd.writeFile(server.io, .{
+        .sub_path = staging,
+        .data = bytes,
+        .flags = .{ .permissions = .executable_file },
+    });
+    try cwd.rename(staging, cwd, path, server.io);
+    try out.print("{{\"program\":\"@{s}\",\"bytes\":{d},\"hash\":\"{x:0>16}\"}}\n", .{
+        given, bytes.len, std.hash.Wyhash.hash(0, bytes),
+    });
+    return 201;
+}
+
+/// Resolve `@<name>` to `<data>/programs/<name>`, or return a host path unchanged.
+fn program_path_resolve(server: *Server, given: []const u8) ![]const u8 {
+    if (!std.mem.startsWith(u8, given, "@")) return given;
+    const name = given[1..];
+    if (!strategy_name_valid(name)) return error.BadRequest;
+    const uploaded = try print(server, "{s}/programs/{s}", .{ server.options.data_directory, name });
+    std.Io.Dir.cwd().access(server.io, uploaded, .{}) catch {
+        server.detail = try print(server, "no program uploaded as {s}", .{name});
+        return error.BadRequest;
+    };
+    return uploaded;
+}
+
 fn strategy_name_valid(name: []const u8) bool {
     if (name.len == 0 or name.len > 64 or name[0] == '.') return false;
     for (name) |c| {
@@ -5627,6 +5704,7 @@ pub fn system_arguments(
     if (sources != 1) return error.BadRequest;
     if (asked.system) |system| try argv.appendSlice(arena, &.{ "--system", system });
     if (asked.program) |program| try argv.appendSlice(arena, &.{ "--program", program });
+    if (asked.program_follow) try argv.append(arena, "--program-follow");
     if (asked.compose) |compose| try argv.appendSlice(arena, &.{ "--compose", compose });
     if (asked.kubernetes) |manifests| try argv.appendSlice(arena, &.{ "--kubernetes", manifests });
     if (asked.images) |list| try argv.appendSlice(arena, &.{ "--images", list });

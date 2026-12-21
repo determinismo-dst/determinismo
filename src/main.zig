@@ -585,6 +585,12 @@ const Arguments = struct {
     strategy_command: ?[]const u8 = null,
     /// Its plugins' files followed (strategies.zig): new bytes reach the next timelines.
     strategy_follow: bool = false,
+    /// Hot-reloadable test program binary (`--program-follow`): parks det-composer right after
+    /// setup_complete (`det.program_follow=1`) and streams replacement binaries into
+    /// `/run/det/program` for subsequent root AND mid-timeline branches without rebooting setup.
+    program_follow: bool = false,
+    /// Host path to watch for replacement test program binaries (defaults to `program_path`).
+    program_follow_path: ?[]const u8 = null,
     tape_directory: ?[]const u8 = null,
     /// Replay the branch recorded in this tape.
     tape_path: ?[]const u8 = null,
@@ -1147,10 +1153,17 @@ fn system_run(init: std.process.Init, vm: *VM, arguments_given: Arguments) !u32 
         if (arguments.dev_directory != null) options.cmdline = try std.fmt.allocPrint(arena, "{s} det.dev=1", .{options.cmdline});
         // The test program's host checks, by the program itself in the scenario's name.
         if (arguments.program_path) |program| {
+            // Under --program-follow on the CLI, the user may overwrite `program` on disk while
+            // initial branches are still running: keep an immutable copy of the initial binary
+            // (and its .macos sibling on macOS) so in-flight branches run their own host check.
+            const initial_check_program = if (arguments.program_follow and arguments.tape_path == null)
+                runs.artifact_keep(arena, init.io, try runs.data_directory(arena, arguments.data_directory), program) catch program
+            else
+                program;
             const host_checks = try arena.create(checks.Hook);
             host_checks.* = .{
                 .checks = if (prepared) |system| system.system.checks else &.{},
-                .program = program,
+                .program = initial_check_program,
                 .scenario = scenario orelse "",
                 .lines = if (prepared) |system| system.program_lines else null,
                 .passing_one_in = arguments.keep_passing_checks,
@@ -2062,7 +2075,7 @@ fn cmdline_build(
     arguments: *const Arguments,
     scenario: ?[]const u8,
 ) ![]const u8 {
-    var parts: [16][]const u8 = undefined; // The base and each word below: 15, room to spare.
+    var parts: [20][]const u8 = undefined; // The base and each word below, room to spare.
     var count: u32 = 0;
     parts[count] = base;
     count += 1;
@@ -2128,6 +2141,10 @@ fn cmdline_build(
         parts[count] = try std.fmt.allocPrint(arena, "det.fault_poll_ms={d}", .{arguments.fault_poll_ms});
         count += 1;
     }
+    if (arguments.program_follow) { // det-composer's: park after setup_complete for binary swap.
+        parts[count] = "det.program_follow=1";
+        count += 1;
+    }
     return std.mem.join(arena, " ", parts[0..count]);
 }
 
@@ -2152,7 +2169,7 @@ fn command_run(context: Context, vm: *VM, options: *const VM.Options, from_snaps
         .failed => std.process.exit(1),
         .debug_exit => |status| std.process.exit(status),
         .shutdown, .hlt, .moment_reached, .command_done, .hung => {},
-        .setup_complete, .strategy_ended => unreachable, // No strategy runs here.
+        .setup_complete, .strategy_ended, .program_swapped => unreachable, // No strategy runs here.
     }
 }
 
@@ -2183,6 +2200,10 @@ const Exploration = struct {
     tape_directory: ?[]const u8 = null,
     /// Set when replaying one recorded branch.
     replay: ?struct { header: tape.Header, overrides: *tape.Overrides } = null,
+    /// For a mid-timeline `--tape` replay, the program active inside `start` (the last ancestor's).
+    replay_parent_program: ?[]const u8 = null,
+    /// For a mid-timeline `--tape` replay whose own `header.program` differs from its parent's.
+    replay_swap_bytes: ?[]const u8 = null,
     /// The replayed timeline extended as another (--extend): the one it was opened on and the
     /// moment, the new one's lineage (the parent's, then the parent up to the moment), and its
     /// tape, its header written as its number was taken.
@@ -3154,7 +3175,22 @@ fn command_explore(
         var own_clock = options.*;
         if (replay.header.clock_jitter_seed) |jitter| own_clock.tsc_jitter_seed = jitter;
         var failure: ?node_core.ChainFailure = null;
-        start = try node_core.chain(context.arena, vm, options, start, chain, directory, ancestor, &failure);
+        var replay_last_program: ?[]const u8 = null;
+        start = try node_core.chain_with_program(context.arena, vm, options, start, chain, directory, ancestor, &failure, &replay_last_program);
+        if (arguments.tape_snapshot == null) {
+            if (chain.len == 0) {
+                if (replay.header.program) |prog_path| {
+                    const bytes = try node_core.program_bytes_load(context.arena, prog_path);
+                    start = try node_core.program_swap_snapshot(context.arena, vm, options, start, bytes);
+                    replay_last_program = prog_path;
+                }
+            } else if (!node_core.program_same(replay.header.program, replay_last_program)) {
+                if (replay.header.program) |prog_path| {
+                    exploration.replay_swap_bytes = try node_core.program_bytes_load(context.arena, prog_path);
+                }
+            }
+        }
+        exploration.replay_parent_program = replay_last_program;
         // Futures from a moment of the taped branch (`--tape ... --from-vtime-ms`, causality
         // analysis): the branch itself replayed to the moment, then new branches from there,
         // with their own seeds.
@@ -3163,8 +3199,15 @@ fn command_explore(
             const recorded = try Recorded.load(context.arena, directory, replay.header.branch, replay.header.branch_seed, own);
             const at = ms * std.time.ns_per_ms;
             const branch_point = replay.header.chain.len > 0;
+            if (!branch_point and node_core.program_follow_active(&own_clock)) {
+                own_clock.program_go = true;
+            } else if (branch_point) if (exploration.replay_swap_bytes) |bytes| {
+                own_clock.program_stream = bytes;
+                own_clock.program_stream_mid_timeline = true;
+            };
             start = try node_make(context.arena, vm, &own_clock, start, recorded, at, branch_point);
             exploration.replay = null;
+            exploration.replay_swap_bytes = null;
             exploration.exploration_seed = futures_seed(exploration.exploration_seed, start);
         }
     }
@@ -3206,6 +3249,13 @@ fn command_explore(
     multiverse.* = .{ .nodes = system_nodes(arguments.system) };
     // A resumed run's recorded timelines count in its verdict as its own do (CE29).
     if (exploration.done) |resumed| try resumed.merge_into(multiverse);
+    const program_follow: ?*ProgramFollow = if (exploration.replay == null and arguments.program_follow and arguments.program_path != null) pf: {
+        const made = try context.arena.create(ProgramFollow);
+        const watch = arguments.program_follow_path orelse arguments.program_path.?;
+        const data = try runs.data_directory(context.arena, arguments.data_directory);
+        made.* = try ProgramFollow.init(context.io, data, watch, start, arguments.program_path.?);
+        break :pf made;
+    } else null;
     const branches = Branches{
         .snapshot = start,
         .setup = snapshot,
@@ -3215,6 +3265,7 @@ fn command_explore(
         .arguments = branch_arguments,
         .deadline_ns = if (arguments.time_budget_ns) |ns| time_start_ns + ns else null,
         .draws = if (branch_arguments.events_directory != null) try context.arena.create(draws_zig.Draws) else null,
+        .program_follow = program_follow,
     };
     const jobs = jobs_count(arguments);
     // Where the run's workers spend their time, minute by minute (activity.zig): every process
@@ -3847,6 +3898,68 @@ const Branches = struct {
     /// A timeline is the same whichever worker runs it, so a worker that finished takes the
     /// next instead of idling while others run long ones.
     next: ?*std.atomic.Value(u32) = null,
+    /// Hot-reloadable test program binary manager (`--program-follow`).
+    program_follow: ?*ProgramFollow = null,
+};
+
+const ProgramFollow = struct {
+    watch_path: []const u8,
+    data: []const u8,
+    io: std.Io,
+    base_snapshot: *const Snapshot,
+    active_snapshot: *const Snapshot,
+    active_program: ?[]const u8 = null,
+    active_bytes: ?[]const u8 = null,
+    active_hash: u64 = 0,
+
+    fn init(io: std.Io, data: []const u8, watch_path: []const u8, base: *const Snapshot, initial_program: []const u8) !ProgramFollow {
+        const cwd = std.Io.Dir.cwd();
+        const bytes = try cwd.readFileAlloc(io, initial_program, std.heap.page_allocator, .unlimited);
+        defer std.heap.page_allocator.free(bytes);
+        return .{
+            .watch_path = watch_path,
+            .data = data,
+            .io = io,
+            .base_snapshot = base,
+            .active_snapshot = base,
+            .active_hash = std.hash.Wyhash.hash(0, bytes),
+        };
+    }
+
+    fn refresh(pf: *ProgramFollow, arena: std.mem.Allocator, vm: *VM, options: *const VM.Options) void {
+        const cwd = std.Io.Dir.cwd();
+        const bytes = cwd.readFileAlloc(pf.io, pf.watch_path, std.heap.page_allocator, .unlimited) catch return;
+        if (bytes.len == 0) {
+            std.heap.page_allocator.free(bytes);
+            return;
+        }
+        const hash = std.hash.Wyhash.hash(0, bytes);
+        if (hash == pf.active_hash) {
+            std.heap.page_allocator.free(bytes);
+            return;
+        }
+        const kept = runs.artifact_keep(arena, pf.io, pf.data, pf.watch_path) catch |err| {
+            say("[determinismo] program-follow: could not keep {s} ({s}); staying on previous\n", .{ pf.watch_path, @errorName(err) });
+            std.heap.page_allocator.free(bytes);
+            return;
+        };
+        const kept_bytes = arena.dupe(u8, bytes) catch {
+            std.heap.page_allocator.free(bytes);
+            return;
+        };
+        std.heap.page_allocator.free(bytes);
+        const swapped = node_core.program_swap_snapshot(arena, vm, options, pf.base_snapshot, kept_bytes) catch |err| {
+            say("[determinismo] program-follow: swap snapshot failed ({s}); staying on previous\n", .{@errorName(err)});
+            return;
+        };
+        pf.active_snapshot = swapped;
+        pf.active_program = kept;
+        pf.active_bytes = kept_bytes;
+        pf.active_hash = hash;
+        say("[determinismo] program-follow: hot-swapped to {s} ({d} bytes, hash {x:0>16})\n", .{
+            kept, kept_bytes.len, hash,
+        });
+    }
 };
 
 const jobs_max = 256;
@@ -3899,6 +4012,14 @@ fn explore_branches(context: Context, vm: *VM, options: *VM.Options, branches: B
         const held = if (branches.pool) |pool| (pool.take_unless(wait_over) orelse break) else null;
         defer if (held) |cpu| branches.pool.?.give(cpu);
         if (held != null) if (timeline_admission) |admitted| @atomicStore(u64, admitted, 1, .monotonic);
+        // Flat exploration with --program-follow: check watch_path before launching this branch.
+        if (branches.plan == null and exploration.replay == null) if (branches.program_follow) |pf| {
+            pf.refresh(context.arena, vm, options);
+            place.snapshot = pf.active_snapshot;
+            place.program = pf.active_program;
+            place.parent_program = pf.active_program;
+            place.swap_bytes = null;
+        };
         // Its strategy hears it start first, and may give it another seed (another random
         // future) and, from the setup snapshot, its own clock, which its tape's header then
         // says (a replay takes them from there).
@@ -3958,6 +4079,15 @@ fn explore_branches(context: Context, vm: *VM, options: *VM.Options, branches: B
         options.branch_signal = place.path.len > 0 and branches.arguments.from_vtime_ms == null and
             resumed == null;
         defer options.branch_signal = false;
+        options.program_go = place.path.len == 0 and node_core.program_follow_active(options) and
+            branches.arguments.from_vtime_ms == null and resumed == null;
+        defer options.program_go = false;
+        options.program_stream = if (resumed == null) place.swap_bytes else null;
+        options.program_stream_mid_timeline = options.program_stream != null and place.path.len > 0;
+        defer {
+            options.program_stream = null;
+            options.program_stream_mid_timeline = false;
+        }
         if (resumed) |path| {
             const idle = try Snapshot.disk_idle(std.fs.path.dirname(path) orelse ".", std.fs.path.basename(path));
             options.from_hold = .{ .idle = idle };
@@ -3965,9 +4095,15 @@ fn explore_branches(context: Context, vm: *VM, options: *VM.Options, branches: B
         defer options.from_hold = null;
         // Its strategy judges it at its end too, when it wants (after the program's checks).
         var strategy_check: StrategyCheck = undefined;
+        var swapped_checks: checks.Hook = undefined;
         const end_checks_own = options.end_checks;
+        if (place.program) |swapped_prog| if (end_checks_own) |existing| if (checks.Hook.of(existing)) |hook| {
+            swapped_checks = hook.*;
+            swapped_checks.program = swapped_prog;
+            options.end_checks = swapped_checks.end_checks();
+        };
         if (exploration.strategy) |strategy| if (strategy.wants_check) {
-            strategy_check = .{ .inner = end_checks_own, .strategy = strategy, .index = place.index };
+            strategy_check = .{ .inner = options.end_checks, .strategy = strategy, .index = place.index };
             options.end_checks = strategy_check.hook();
         };
         try vm.init_from_snapshot(options, place.snapshot);
@@ -4205,6 +4341,7 @@ fn branch_announce(
             .tsc_jitter_seed = exploration.tsc_jitter_seed,
             .machine = exploration.machine,
             .strategy = if (exploration.strategy) |strategy| strategy.commands else null,
+            .program = place.program,
             .margin_branches = place.margin_branches,
         });
     }
@@ -4235,6 +4372,9 @@ fn branch_place(branches: Branches, index_flat: usize, single: bool, position: u
         .path = if (replay) |tape_replay| tape_replay.header.chain else &.{},
         .jitter_seed = if (replay) |tape_replay| tape_replay.header.clock_jitter_seed else null,
         .margin_branches = if (replay) |tape_replay| tape_replay.header.margin_branches else null,
+        .program = if (replay) |tape_replay| tape_replay.header.program else null,
+        .parent_program = exploration.replay_parent_program,
+        .swap_bytes = exploration.replay_swap_bytes,
     };
 }
 
@@ -4261,6 +4401,12 @@ const Planned = struct {
     /// Its stepper's margin (VM.Options.margin_branches): its strategy's choice at its branch,
     /// its tape's header saying it (a replay steps alike). Null: the run's.
     margin_branches: ?u32 = null,
+    /// Hot-swapped test program binary for this branch (`--program-follow`), kept path.
+    program: ?[]const u8 = null,
+    /// Hot-swapped test program binary already present in `snapshot` (null = original `/det/program`).
+    parent_program: ?[]const u8 = null,
+    /// Non-null only when a mid-timeline branch (`path.len > 0`) must stream `program` on restore.
+    swap_bytes: ?[]const u8 = null,
 };
 
 /// How a branch went, for planning the next generation: the behaviors it reached first, when.
@@ -4740,7 +4886,8 @@ fn explore_tree(
         state.filler_waits = startable and queue_filler_held(&state, judging != null);
         state.filler_held += @intFromBool(startable and queue_filler_held(&state, judging != null));
         state.queue_held += @intFromBool(state.gated);
-        if (startable and !state.gated) if (try queue_take(arena, &state, judging != null, branches.snapshot)) |place| {
+        if (startable and !state.gated) if (try queue_take(arena, &state, judging != null, branches.snapshot)) |taken| {
+            var place = taken;
             // A resumed run's recorded timeline: its summary, not the timeline again.
             if (state.resumed) |resumed| if (resumed.summaries.get(place.index)) |bytes| {
                 summary_load(&batch.items[batch.summaries.count], bytes);
@@ -4748,6 +4895,25 @@ fn explore_tree(
                 try batch.plan.append(arena, place);
                 continue;
             };
+            // Hot-swappable test program (--program-follow): check watch_path in the explorer
+            // parent before forking this timeline. Root branches use the cached derived setup
+            // snapshot (0ms per-branch overhead); mid-timeline branches stream the new binary
+            // on restore whenever active_program differs from place.parent_program.
+            if (branches.program_follow) |pf| {
+                pf.refresh(arena, vm, options);
+                if (place.path.len == 0) {
+                    place.snapshot = pf.active_snapshot;
+                    place.program = pf.active_program;
+                    place.parent_program = pf.active_program;
+                    place.swap_bytes = null;
+                } else if (pf.active_program != null and !node_core.program_same(pf.active_program, place.parent_program)) {
+                    place.program = pf.active_program;
+                    place.swap_bytes = pf.active_bytes;
+                } else {
+                    place.program = place.parent_program;
+                    place.swap_bytes = null;
+                }
+            }
             var mine = tree_branches;
             mine.plan = (&place)[0..1];
             // What the tree knows, with holders or without: past half its table, a timeline keeps
@@ -6809,6 +6975,7 @@ fn judge_plan_one(arena: std.mem.Allocator, branches: Branches, state: *TreeStat
                 null,
             .disk_origin = if (making.disk) |on_disk| .{ .branch = on_disk.branch, .vtime_ns = on_disk.held.vtime_ns } else null,
             .jitter_seed = parent.jitter_seed, // Its parent's clock, unless its strategy chooses one.
+            .parent_program = parent.program,
         });
         returns_planned += 1;
         judging.branches_planned += 1;
@@ -8232,7 +8399,8 @@ fn node_make_start(
             // Each ancestor with its own tape (its overrides), read in turn into one table.
             const ancestor = tape.Overrides.create(arena) catch linux.exit_group(1);
             var failure: ?node_core.ChainFailure = null;
-            from = node_core.chain(arena, vm, options, from, parent.path, making.tape_directory, ancestor, &failure) catch |err| {
+            var chain_last_program: ?[]const u8 = null;
+            from = node_core.chain_with_program(arena, vm, options, from, parent.path, making.tape_directory, ancestor, &failure, &chain_last_program) catch |err| {
                 const segment = failure.?.segment;
                 if (failure.?.tape_unread) {
                     say("[determinismo] tree: branch {d}'s tape unread: {s}\n", .{ segment.branch, @errorName(err) });
@@ -8241,6 +8409,27 @@ fn node_make_start(
                 });
                 linux.exit_group(1);
             };
+            if (parent.path.len == 0) {
+                if (parent_recorded.program) |prog_path| {
+                    const bytes = node_core.program_bytes_load(arena, prog_path) catch linux.exit_group(1);
+                    from = node_core.program_swap_snapshot(arena, vm, options, from, bytes) catch linux.exit_group(1);
+                }
+                if (node_core.program_follow_active(&parent_options)) parent_options.program_go = true;
+            } else if (!node_core.program_same(parent_recorded.program, chain_last_program)) {
+                if (parent_recorded.program) |prog_path| {
+                    parent_options.program_stream = node_core.program_bytes_load(arena, prog_path) catch linux.exit_group(1);
+                    parent_options.program_stream_mid_timeline = true;
+                }
+            }
+        } else {
+            if (parent.path.len == 0 and node_core.program_follow_active(&parent_options)) {
+                parent_options.program_go = true;
+            } else if (parent.path.len > 0 and !node_core.program_same(parent.program, parent.parent_program)) {
+                if (parent.program) |prog_path| {
+                    parent_options.program_stream = node_core.program_bytes_load(arena, prog_path) catch linux.exit_group(1);
+                    parent_options.program_stream_mid_timeline = true;
+                }
+            }
         }
         const snapshot = node_make(arena, vm, &parent_options, from, parent_recorded, at, parent.path.len > 0) catch |err| {
             say("[determinismo] tree: no snapshot at {d}ns of branch {d}: {s}\n", .{
@@ -9530,6 +9719,17 @@ fn parse_arguments(arena: std.mem.Allocator, argv: []const [:0]const u8) !Argume
         }
         if (std.mem.eql(u8, argv[index], "--strategy-follow")) {
             arguments.strategy_follow = true;
+            continue;
+        }
+        if (std.mem.eql(u8, argv[index], "--program-follow")) {
+            arguments.program_follow = true;
+            continue;
+        }
+        if (std.mem.eql(u8, argv[index], "--program-follow-path")) {
+            index += 1;
+            if (index == argv.len) return error.Usage;
+            arguments.program_follow = true;
+            arguments.program_follow_path = argv[index];
             continue;
         }
         if (std.mem.eql(u8, argv[index], "--run-url")) {

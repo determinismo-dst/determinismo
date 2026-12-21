@@ -41,6 +41,9 @@ pub const Header = struct {
     /// by its content's hash): what made its decisions. Null: none, or a tape from before
     /// 2026-11-19. A replay needs none of them.
     strategy: ?[]const u8 = null,
+    /// Hot-swapped test program binary (`--program-follow`), kept by content hash in artifacts/.
+    /// Null when the timeline ran the original system disk's `/det/program`.
+    program: ?[]const u8 = null,
     /// Its stepper's margin, when its strategy chose one (VM.Options.margin_branches): how it was
     /// stepped, never what the guest saw (a replay steps alike, for its timings).
     margin_branches: ?u32 = null,
@@ -379,6 +382,11 @@ pub fn write_header(fd: linux.fd_t, header: Header) void {
         writer.writeAll(",\"strategy\":") catch unreachable;
         std.json.Stringify.value(text, .{}, &writer) catch unreachable;
     }
+    if (header.program) |path| {
+        assert(path.len <= strategy_size_max);
+        writer.writeAll(",\"program\":") catch unreachable;
+        std.json.Stringify.value(path, .{}, &writer) catch unreachable;
+    }
     if (header.fork) |fork| {
         writer.print(",\"from_branch\":{d},\"from_vtime_ns\":{d}", .{
             fork.branch, fork.vtime_ns,
@@ -666,6 +674,10 @@ fn header_take(header_line: []const u8, fba: *std.heap.FixedBufferAllocator) !He
         else
             null,
         .strategy = if (header.object.get("strategy")) |text|
+            (if (text == .string) text.string else return error.BadTape)
+        else
+            null,
+        .program = if (header.object.get("program")) |text|
             (if (text == .string) text.string else return error.BadTape)
         else
             null,

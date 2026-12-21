@@ -214,13 +214,13 @@ fn results_parse(arena: std.mem.Allocator, text: []const u8) !Results {
 /// what drives an exploration (its tape has the seeds and decisions).
 fn replay_argv(arena: std.mem.Allocator, argv: []const [:0]const u8, run_key: ?linux.pid_t) ![]const []const u8 {
     const with_value = [_][]const u8{
-        "--branches",       "--time-budget",   "--jobs",       "--record",         "--tape-dir",
-        "--events-dir",     "--branching",     "--generation", "--pipeline",       "--horizon",
-        "--return-offsets", "--strategy",      "--shard",      "--verify-replays", "--save-snapshots",
-        "--save-at-ms",     "--data",          "--branch",     "--tape",           "--at-vtime-ms",
-        "--until",          "--run-directory", "--exec",       "--exec-script",    "--rewind-ms",
-        "--from-branch",    "--from-vtime-ms", "--from-exec",  "--from-snapshot",  "--trace",
-        "--events",         "--seed",          "--run-key",
+        "--branches",       "--time-budget",   "--jobs",       "--record",              "--tape-dir",
+        "--events-dir",     "--branching",     "--generation", "--pipeline",            "--horizon",
+        "--return-offsets", "--strategy",      "--shard",      "--verify-replays",      "--save-snapshots",
+        "--save-at-ms",     "--data",          "--branch",     "--tape",                "--at-vtime-ms",
+        "--until",          "--run-directory", "--exec",       "--exec-script",         "--rewind-ms",
+        "--from-branch",    "--from-vtime-ms", "--from-exec",  "--from-snapshot",       "--trace",
+        "--events",         "--seed",          "--run-key",    "--program-follow-path",
     };
     const alone = [_][]const u8{ "--resume", "--archive", "--no-archive", "--continue" };
     // Futures from a saved machine replay from it, released where they were, by their index:

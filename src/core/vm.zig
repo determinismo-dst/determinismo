@@ -103,6 +103,13 @@ frozen: bool,
 branches_offset: u64,
 /// Stop the run when the guest signals setup_complete (to snapshot there).
 stop_at_setup_complete: bool,
+/// Stop the run when `det-agent` signals `program_swapped` (after streaming a new binary).
+stop_at_program_swapped: bool = false,
+program_swapped: bool = false,
+/// Raw binary stream fed to `det-agent` via `DET_OP_ACTION` (`--program-follow`).
+program_stream: ?ProgramStream = null,
+/// Pending `det:branch ...` action to deliver right after a mid-timeline `program_stream` ends.
+branch_signal_after_swap: ?[]const u8 = null,
 /// A timeline's ceiling of virtual time (TSC): past it, at the next timer interrupt (an exact
 /// point, the same in a replay), the run ends as hung.
 vtime_limit_tsc: ?u64,
@@ -488,6 +495,15 @@ pub const Options = struct {
     /// fault injector perturbs the branch at once (guest/runtime/faults.zig). Every run from a
     /// node has it, timelines and the replays that make nodes alike: the same machine either way.
     branch_signal: bool = false,
+    /// Release `det-composer`'s post-setup `/run/det-program-go` FIFO (`--program-follow`).
+    program_go: bool = false,
+    /// Stream these raw bytes to `det-agent` (`det:put`) into `/run/det/program` on restore.
+    program_stream: ?[]const u8 = null,
+    /// True when `program_stream` runs at a mid-timeline branch point (`t > 0`) rather than
+    /// the paused post-setup snapshot (`t = 0`), so `det-agent` freezes `det-composer` across swap.
+    program_stream_mid_timeline: bool = false,
+    /// Stop `vm.run()` as soon as `det-agent` emits `program_swapped` (for derived setup snapshots).
+    stop_at_program_swapped: bool = false,
     /// Or the moment is the first event matching this condition.
     until: ?*const query.Condition = null,
     disks: []const Disk = &.{},
@@ -574,9 +590,17 @@ test "an exploration's jitter comes from its seed, never the exact clock" {
     for ([_]u64{ 0, 1, 7, std.math.maxInt(u64) }) |seed| try std.testing.expect(jitter_from_seed(seed) != 0);
 }
 
+pub const ProgramStream = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+    mid_timeline: bool = false,
+    phase: enum { begin, data, end } = .begin,
+};
+
 pub const Outcome = union(enum) {
     shutdown, // A triple fault: how the guest reboots with reboot=t.
     setup_complete, // Only with Options.stop_at_setup_complete.
+    program_swapped, // Only with Options.stop_at_program_swapped.
     moment_reached, // Only with Options.moment_vtime_ns and no command.
     hung, // Past Options.vtime_limit_ns without finishing.
     command_done, // Only with Options.moment_command: the command at the moment finished.
@@ -802,9 +826,29 @@ pub fn init_from_snapshot(vm: *VM, options: *const Options, snapshot: *const Sna
     // replay, whatever this VM ran before (a holder goes on with its own timeline's).
     if (options.from_hold == null) vm.checkpoint_next_ns = 0;
     assert(vm.branches_offset == snapshot.branches);
-    if (options.branch_signal) {
+    vm.stop_at_program_swapped = options.stop_at_program_swapped;
+    vm.program_swapped = false;
+    vm.program_stream = null;
+    vm.branch_signal_after_swap = null;
+    if (options.program_stream) |bytes| {
+        assert(options.from_hold == null);
+        vm.program_stream = .{
+            .bytes = bytes,
+            .mid_timeline = options.program_stream_mid_timeline,
+        };
+        if (options.branch_signal) {
+            vm.branch_signal_after_swap = vm.branch_action_make(snapshot);
+        } else if (options.program_go) {
+            vm.branch_signal_after_swap = "det:go";
+        }
+        try vm.irq_pulse(irq_action);
+    } else if (options.branch_signal) {
         assert(options.from_hold == null); // A holder continues its own timeline.
         vm.action_pending = vm.branch_action_make(snapshot);
+        try vm.irq_pulse(irq_action);
+    } else if (options.program_go) {
+        assert(options.from_hold == null);
+        vm.action_pending = "det:go";
         try vm.irq_pulse(irq_action);
     }
 }
@@ -1280,7 +1324,7 @@ pub const EndChecks = struct {
 /// built-in properties of a timeline that ended (not of one stopped at setup or at a moment).
 pub fn run_until_exit(vm: *VM) !Outcome {
     const outcome = if (vm.ap_count > 0) try vm.run_loop_fast() else try vm.run_loop();
-    if (vm.builtin_properties and outcome != .setup_complete) {
+    if (vm.builtin_properties and outcome != .setup_complete and outcome != .program_swapped) {
         const cut_short = outcome == .moment_reached or outcome == .command_done or
             outcome == .strategy_ended;
         const end = try vm.moment();
@@ -3024,6 +3068,7 @@ fn io_out(vm: *VM, port: u16, bytes: []const u8) !?Outcome {
                 const setup_is_complete = vm.events.setup_complete != null;
                 if (!setup_was_complete and setup_is_complete) return .setup_complete;
             }
+            if (vm.stop_at_program_swapped and vm.program_swapped) return .program_swapped;
         },
         port_debug_exit => return .{ .debug_exit = bytes[0] },
         else => {}, // Writes to absent devices are dropped, as on an ISA bus.
@@ -3151,18 +3196,57 @@ fn handle_request(vm: *VM, address: u64) !void {
                     if (try advisor.event(advisor.context, moment_now, source, line)) vm.strategy_ended = true;
                 }
                 if (vm.pull_note) |note| note.event(note.context, moment_now.vtime_ns);
+                if (vm.stop_at_program_swapped and std.mem.startsWith(u8, line, "{\"event\":\"program_swapped\"")) {
+                    vm.program_swapped = true;
+                }
                 if (vm.moment_printing) {
                     std.debug.print("[guest @ {d}ns] {s}\n", .{ moment_now.vtime_ns, line });
                 }
             }
         },
         request_operation_action => {
-            const action = vm.action_pending orelse "";
-            vm.action_pending = null;
-            assert(action.len <= step_size_max);
-            const action_size: u32 = @intCast(action.len);
-            @memcpy(page[request_header_size..][0..action_size], action[0..action_size]);
-            std.mem.writeInt(u32, page[4..8], action_size, .little);
+            if (vm.program_stream) |*stream| {
+                const prefix = "det:put\x00";
+                switch (stream.phase) {
+                    .begin => {
+                        const tag = if (stream.mid_timeline) prefix ++ "BM" else prefix ++ "B";
+                        @memcpy(page[request_header_size..][0..tag.len], tag);
+                        std.mem.writeInt(u32, page[4..8], @intCast(tag.len), .little);
+                        stream.phase = if (stream.bytes.len > 0) .data else .end;
+                        try vm.irq_pulse(irq_action);
+                    },
+                    .data => {
+                        const header = prefix ++ "D";
+                        const max_chunk = step_size_max - header.len;
+                        const rem = stream.bytes.len - stream.offset;
+                        const take = @min(rem, max_chunk);
+                        @memcpy(page[request_header_size..][0..header.len], header);
+                        @memcpy(page[request_header_size + header.len ..][0..take], stream.bytes[stream.offset..][0..take]);
+                        std.mem.writeInt(u32, page[4..8], @intCast(header.len + take), .little);
+                        stream.offset += take;
+                        if (stream.offset >= stream.bytes.len) stream.phase = .end;
+                        try vm.irq_pulse(irq_action);
+                    },
+                    .end => {
+                        const tag = prefix ++ "E";
+                        @memcpy(page[request_header_size..][0..tag.len], tag);
+                        std.mem.writeInt(u32, page[4..8], @intCast(tag.len), .little);
+                        vm.program_stream = null;
+                        if (vm.branch_signal_after_swap) |after| {
+                            vm.branch_signal_after_swap = null;
+                            vm.action_pending = after;
+                            try vm.irq_pulse(irq_action);
+                        }
+                    },
+                }
+            } else {
+                const action = vm.action_pending orelse "";
+                vm.action_pending = null;
+                assert(action.len <= step_size_max);
+                const action_size: u32 = @intCast(action.len);
+                @memcpy(page[request_header_size..][0..action_size], action[0..action_size]);
+                std.mem.writeInt(u32, page[4..8], action_size, .little);
+            }
         },
         request_operation_random => {
             if (size == 0) return error.BadGuestRequest;
@@ -4474,6 +4558,7 @@ fn run_loop_hvf(vm: *VM) !Outcome {
                             const setup_is_complete = vm.events.setup_complete != null;
                             if (!setup_was_complete and setup_is_complete) return .setup_complete;
                         }
+                        if (vm.stop_at_program_swapped and vm.program_swapped) return .program_swapped;
                     },
                     else => {
                         std.log.err("unknown DET hypercall {d}", .{ex.x0});

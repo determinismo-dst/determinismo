@@ -24,6 +24,8 @@ pub const Recorded = struct {
     /// Null only where no tapes are kept: then nothing was overridden (the explorer steers only
     /// into a tape, VM.decide_random).
     tape: ?*tape.Overrides,
+    /// Hot-swapped test program binary recorded in this branch's tape header (`--program-follow`).
+    program: ?[]const u8 = null,
 
     /// Timeline `index`'s, its tape read from `directory` into `buffer` (none there: nothing
     /// was overridden in it).
@@ -35,7 +37,9 @@ pub const Recorded = struct {
         buffer: *tape.Overrides,
     ) !Recorded {
         const known = directory orelse return .{ .seed = seed, .tape = null };
-        return .{ .seed = seed, .tape = try tape_overrides(arena, known, index, buffer) };
+        var program: ?[]const u8 = null;
+        const overrides = try tape_overrides_with_program(arena, known, index, buffer, &program);
+        return .{ .seed = seed, .tape = overrides, .program = program };
     }
 };
 
@@ -44,6 +48,16 @@ pub fn tape_overrides(
     directory: []const u8,
     index: u32,
     overrides: *tape.Overrides,
+) !?*tape.Overrides {
+    return tape_overrides_with_program(arena, directory, index, overrides, null);
+}
+
+fn tape_overrides_with_program(
+    arena: std.mem.Allocator,
+    directory: []const u8,
+    index: u32,
+    overrides: *tape.Overrides,
+    program_out: ?*?[]const u8,
 ) !?*tape.Overrides {
     const path = try std.fmt.allocPrintSentinel(arena, "{s}/branch-{d}.jsonl", .{ directory, index }, 0);
     const fd = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -58,8 +72,71 @@ pub fn tape_overrides(
         try source.appendSlice(arena, chunk[0..size]);
     }
     var scratch: [64 * 1024]u8 = undefined;
-    _ = try tape.parse(source.items, &scratch, overrides);
+    const header = try tape.parse(source.items, &scratch, overrides);
+    if (program_out) |out| {
+        out.* = if (header.program) |p| try arena.dupe(u8, p) else null;
+    }
     return overrides;
+}
+
+/// Read a kept program binary from disk (`<data>/artifacts/...`).
+pub fn program_bytes_load(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    const fd = linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return error.ProgramRead;
+    defer _ = linux.close(@intCast(fd));
+    var data: std.ArrayList(u8) = .empty;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const size = linux.read(@intCast(fd), &chunk, chunk.len);
+        if (linux.errno(size) != .SUCCESS) return error.ProgramRead;
+        if (size == 0) break;
+        try data.appendSlice(arena, chunk[0..size]);
+    }
+    return data.items;
+}
+
+pub fn program_follow_active(options: *const VM.Options) bool {
+    return std.mem.indexOf(u8, options.cmdline, "det.program_follow=1") != null;
+}
+
+pub fn program_same(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+/// Derive a post-setup snapshot from `base` (parked on `/run/det-program-go`) by streaming
+/// `program_bytes` into `/run/det/program` and stopping right at `program_swapped`.
+pub fn program_swap_snapshot(
+    arena: std.mem.Allocator,
+    vm: *VM,
+    options: *const VM.Options,
+    base: *const Snapshot,
+    program_bytes: []const u8,
+) !*const Snapshot {
+    var probe = options.*;
+    probe.seed = 0;
+    probe.branch_signal = false;
+    probe.program_go = false;
+    probe.program_stream = program_bytes;
+    probe.program_stream_mid_timeline = false;
+    probe.stop_at_program_swapped = true;
+    probe.moment_vtime_ns = null;
+    probe.moment_command = null;
+    probe.moment_continue = false;
+    probe.until = null;
+    probe.events_fd = null;
+    try vm.init_from_snapshot(&probe, base);
+    const outcome = try vm.run_until_exit();
+    if (outcome != .program_swapped) {
+        vm.deinit();
+        return error.ProgramSwapFailed;
+    }
+    const snapshot = try arena.create(Snapshot);
+    try snapshot.take_copy(vm);
+    vm.deinit();
+    return snapshot;
 }
 
 pub fn moment_after_snapshot(snapshot: *const Snapshot, vtime_ns: u64) !void {
@@ -86,6 +163,7 @@ pub fn make(
     var probe = options.*;
     probe.seed = recorded.seed;
     probe.branch_signal = branch_point;
+    probe.stop_at_program_swapped = false;
     probe.moment_vtime_ns = vtime_ns;
     probe.moment_command = null;
     probe.moment_continue = false;
@@ -160,7 +238,23 @@ pub fn chain(
     buffer: *tape.Overrides,
     failure: *?ChainFailure,
 ) !*const Snapshot {
+    return chain_with_program(arena, vm, options, from, path, tape_directory, buffer, failure, null);
+}
+
+pub fn chain_with_program(
+    arena: std.mem.Allocator,
+    vm: *VM,
+    options: *const VM.Options,
+    from: *const Snapshot,
+    path: []const tape.Segment,
+    tape_directory: ?[]const u8,
+    buffer: *tape.Overrides,
+    failure: *?ChainFailure,
+    last_program_out: ?*?[]const u8,
+) !*const Snapshot {
     var start = from;
+    var active_program: ?[]const u8 = null;
+    const follow_active = program_follow_active(options);
     for (path, 0..) |segment, depth| {
         const recorded = Recorded.load(arena, tape_directory, segment.branch, segment.seed, buffer) catch |err| {
             failure.* = .{ .segment = segment, .tape_unread = true };
@@ -168,11 +262,39 @@ pub fn chain(
         };
         // Each ancestor on the clock it ran on (`options`: the run's, for one that had none).
         var segment_options = options.*;
+        segment_options.program_go = false;
+        segment_options.program_stream = null;
+        segment_options.program_stream_mid_timeline = false;
+        segment_options.stop_at_program_swapped = false;
         if (segment.jitter_seed) |jitter| segment_options.tsc_jitter_seed = jitter;
+        if (depth == 0) {
+            if (recorded.program) |prog_path| {
+                const bytes = program_bytes_load(arena, prog_path) catch |err| {
+                    failure.* = .{ .segment = segment, .tape_unread = true };
+                    return err;
+                };
+                start = program_swap_snapshot(arena, vm, options, start, bytes) catch |err| {
+                    failure.* = .{ .segment = segment, .tape_unread = false };
+                    return err;
+                };
+            }
+            if (follow_active) segment_options.program_go = true;
+        } else if (!program_same(recorded.program, active_program)) {
+            if (recorded.program) |prog_path| {
+                const bytes = program_bytes_load(arena, prog_path) catch |err| {
+                    failure.* = .{ .segment = segment, .tape_unread = true };
+                    return err;
+                };
+                segment_options.program_stream = bytes;
+                segment_options.program_stream_mid_timeline = true;
+            }
+        }
+        active_program = recorded.program;
         start = make(arena, vm, &segment_options, start, recorded, segment.vtime_ns, depth > 0) catch |err| {
             failure.* = .{ .segment = segment, .tape_unread = false };
             return err;
         };
     }
+    if (last_program_out) |out| out.* = active_program;
     return start;
 }

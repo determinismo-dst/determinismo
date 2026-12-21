@@ -35,6 +35,17 @@ const reseed_action = ": det:reseed";
 /// session's REPL: each message to the relay's FIFO, det-nrepl-relay serve, without a process
 /// started for it). Not a command: no events but its end.
 const send_action = "det:send ";
+/// Raw binary hot-swap protocol for `--program-follow`:
+///   `det:put\x00B`           begin streaming a new test program into /run/det/program.part
+///   `det:put\x00D<raw>`      append up to 4071 raw bytes (no base64, no fork/exec)
+///   `det:put\x00E`           close, atomically rename to /run/det/program (0755), emit program_swapped
+///   `det:go`                 release composer's post-setup `/run/det-program-go` FIFO
+const put_prefix = "det:put\x00";
+const go_action = "det:go";
+const program_override_dir = "/run/det";
+const program_override_part = "/run/det/program.part";
+const program_override_path = "/run/det/program";
+const program_go_path = "/run/det-program-go";
 pub const hold_path = "/run/det-agent-hold";
 /// `det:frozen <command>`: the command run with the rest of the guest held still (frozen_run),
 /// so that what it reads is the moment's, not a moment its own run let the system reach (a
@@ -178,6 +189,90 @@ fn send(arguments: []const u8) u8 {
     return 0;
 }
 
+/// Unblock `det-composer`'s post-setup FIFO (`/run/det-program-go`). Blocking open ensures
+/// that even if `det-agent` is scheduled before `det-composer` enters `open(O_RDONLY)`, it
+/// waits cleanly instead of failing with ENXIO.
+fn program_go_release() void {
+    const fd = while (true) {
+        const r = linux.open(program_go_path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(r) == .INTR) continue;
+        break r;
+    };
+    if (linux.errno(fd) != .SUCCESS) return;
+    defer _ = linux.close(@intCast(fd));
+    _ = linux.write(@intCast(fd), "go\n", 3);
+}
+
+/// Stream a replacement test program binary straight from the host over `DET_OP_ACTION`
+/// into `/run/det/program` (atomic rename, mode 0755) without base64 or fork/exec.
+/// Payload `"B"` = setup snapshot (composer parked on FIFO); `"BM"` = mid-timeline branch
+/// point (freezes scenario processes during the atomic swap so no spawn races the rename).
+fn program_put_stream(device: linux.fd_t, begin: []const u8) void {
+    const mid_timeline = std.mem.eql(u8, begin, "BM");
+    if (mid_timeline) _ = scenario_pause();
+    defer if (mid_timeline) {
+        _ = scenario_resume();
+    };
+    _ = linux.mkdir(program_override_dir, 0o755);
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
+    const fd_raw = linux.open(program_override_part, flags, 0o755);
+    if (linux.errno(fd_raw) != .SUCCESS) {
+        sdk.event("program_swapped", .{ .ok = false, .bytes = 0 });
+        return;
+    }
+    const fd: linux.fd_t = @intCast(fd_raw);
+    var total: u64 = 0;
+    var ok = true;
+    var buf: [action_size_max + 1]u8 = undefined;
+    while (true) {
+        const res = linux.ioctl(device, ioctl_wait_action, @intFromPtr(&buf));
+        if (linux.errno(res) == .INTR) continue;
+        if (linux.errno(res) != .SUCCESS) {
+            ok = false;
+            break;
+        }
+        if (res == 0) continue;
+        const msg = buf[0..res];
+        if (!std.mem.startsWith(u8, msg, put_prefix)) {
+            ok = false;
+            break;
+        }
+        const rest = msg[put_prefix.len..];
+        if (rest.len == 0) {
+            ok = false;
+            break;
+        }
+        if (rest[0] == 'D') {
+            var data = rest[1..];
+            while (data.len > 0) {
+                const w = linux.write(fd, data.ptr, data.len);
+                if (linux.errno(w) == .INTR) continue;
+                if (linux.errno(w) != .SUCCESS or w == 0) {
+                    ok = false;
+                    break;
+                }
+                total += w;
+                data = data[w..];
+            }
+            if (!ok) break;
+        } else if (rest[0] == 'E') {
+            break;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    _ = linux.fchmod(fd, 0o755);
+    _ = linux.close(fd);
+    if (ok) {
+        if (linux.errno(linux.rename(program_override_part, program_override_path)) != .SUCCESS) {
+            ok = false;
+        }
+    }
+    if (!ok) _ = linux.unlink(program_override_part);
+    sdk.event("program_swapped", .{ .ok = ok, .bytes = total });
+}
+
 const action_size_max = sdk.message_size_max;
 /// Output travels in events, which are JSON-escaped: keep chunks well under the event limit.
 const output_chunk_size = 1024;
@@ -223,6 +318,14 @@ pub fn main() !void {
         }
         if (std.mem.startsWith(u8, action, send_action)) {
             done(send(action[send_action.len..]), 0, false);
+            continue;
+        }
+        if (std.mem.eql(u8, action, go_action)) {
+            program_go_release();
+            continue;
+        }
+        if (std.mem.startsWith(u8, action, put_prefix)) {
+            program_put_stream(@intCast(device), action[put_prefix.len..]);
             continue;
         }
         if (std.mem.eql(u8, action, explore_here_action)) {

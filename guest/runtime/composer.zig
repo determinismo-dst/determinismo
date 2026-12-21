@@ -112,7 +112,22 @@ fn sdk_setup_wait() void {
 }
 const faults_control_path = "/opt/determinismo/faults-control"; // faults.zig's control_path.
 const program_path = "/det/program";
+/// Hot-swapped test program written by det-agent (`det:put`, explore `--program-follow`):
+/// checked before `program_path` on every command spawn so a swap takes effect at `t=0`
+/// OR at any mid-timeline branch point without touching the read-only system erofs disk.
+pub const program_override_path = "/run/det/program";
+/// FIFO waited on right after `setup_complete` when `det.program_follow=1` is on the cmdline:
+/// ensures `det-agent` finishes writing `/run/det/program` (for derived setup snapshots)
+/// before `det-composer` spawns its first command.
+pub const program_go_path = "/run/det-program-go";
 const nodes_path = "/opt/determinismo/bin/det-nodes";
+
+fn active_program_path() [:0]const u8 {
+    if (linux.errno(linux.access(program_override_path, linux.X_OK)) == .SUCCESS) {
+        return program_override_path;
+    }
+    return program_path;
+}
 const nodes = @import("nodes.zig");
 const output = @import("output.zig");
 const schema = sdk.schema;
@@ -295,7 +310,7 @@ const Composer = struct {
         }) else if (composer.node) |node|
             spawn_logged(command.name, &.{ nodes_path, "exec", node, command.path.? })
         else
-            spawn_logged(command.name, &.{ program_path, "run", composer.scenario, command.name });
+            spawn_logged(command.name, &.{ active_program_path(), "run", composer.scenario, command.name });
         composer.running[composer.running_count] = .{ .pid = pid, .command = command };
         composer.running_count += 1;
         composer.started_count += 1;
@@ -477,7 +492,14 @@ pub fn main(init: std.process.Init) !void {
     if (!scenario.snapshot_before_nodes) {
         // Before the timelines part: what each node holds unsynced (nodes.unsynced_report).
         nodes.unsynced_report(&system);
+        // When --program-follow is active, create the barrier FIFO before setup_complete
+        // so the setup snapshot already has it ready; det-agent writes "go\n" to release it
+        // (either immediately for v1, or right after streaming a hot-swapped binary into
+        // /run/det/program for v2+).
+        const follow_program = program_follow_mode();
+        if (follow_program) program_follow_prepare();
         sdk.setup_complete(.{ .scenario = composer.scenario });
+        if (follow_program) program_follow_wait();
         // The fast VM's dev mode (det.dev=1): the developer works in the machine as set up; a
         // timeline starts only from a snapshot of it (det:explore-here), which says so here.
         if (dev_mode()) dev_wait();
@@ -1232,6 +1254,33 @@ test "the composer waits for an SDK's setup in a timeline, never in a fast VM's 
     try std.testing.expect(!sdk_setup_waited(&program, "det.dev=1"));
     // A word, not a prefix: det.dev=10 is not dev mode.
     try std.testing.expect(sdk_setup_waited(&compose, "det.dev=10"));
+}
+
+/// `det.program_follow=1` among the kernel's command line's words (`--program-follow`).
+fn program_follow_mode() bool {
+    var buffer: [4096]u8 = undefined;
+    var words = std.mem.tokenizeAny(u8, cmdline_read(&buffer), " \n");
+    while (words.next()) |word| {
+        if (std.mem.eql(u8, word, "det.program_follow=1")) return true;
+    }
+    return false;
+}
+
+fn program_follow_prepare() void {
+    _ = linux.unlink(program_go_path);
+    _ = linux.mknodat(linux.AT.FDCWD, program_go_path, linux.S.IFIFO | 0o600, 0);
+}
+
+fn program_follow_wait() void {
+    const fd = linux.open(program_go_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return;
+    defer _ = linux.close(@intCast(fd));
+    var buffer: [8]u8 = undefined;
+    while (true) {
+        const result = linux.read(@intCast(fd), &buffer, buffer.len);
+        if (linux.errno(result) == .INTR) continue;
+        break;
+    }
 }
 
 /// Until a timeline explored from the fast VM says go (sdk.dev_go_path, the agent's).
