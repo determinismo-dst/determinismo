@@ -129,7 +129,7 @@ pub fn program_swap_snapshot(
     probe.events_fd = null;
     try vm.init_from_snapshot(&probe, base);
     const outcome = try vm.run_until_exit();
-    if (outcome != .program_swapped) {
+    if (outcome != .program_swapped or !vm.program_swapped_ok) {
         vm.deinit();
         return error.ProgramSwapFailed;
     }

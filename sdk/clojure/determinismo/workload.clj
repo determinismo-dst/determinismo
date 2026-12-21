@@ -493,12 +493,21 @@
   separator first: no output line starts so)."
   (str (char 31) "det-exit "))
 
+(defn- program-var-of
+  "Locate the Var holding `program` so standard nREPL `load-file` or `(def program ...)` updates
+  take effect immediately on subsequent commands."
+  [program]
+  (some (fn [ns-obj]
+          (when-let [v (ns-resolve ns-obj 'program)]
+            (when (and (var? v) (identical? @v program)) v)))
+        (all-ns)))
+
 (defn- command-start
   "One command a connection asks for (`run <scenario> <command>`), in a thread of its own, its
   output (*out*, *err*) on the connection, then its status; the connection's end before the
   command's is its client killed by the composer: the command's flag set, the thread
   interrupted (a blocking read ends), the command ending at its next call into the SDK."
-  [program ^java.net.Socket socket]
+  [current-program ^java.net.Socket socket]
   (let [in (.getInputStream socket)
         out (java.io.PrintWriter. (java.io.OutputStreamWriter. (.getOutputStream socket) "UTF-8") true)
         line (.readLine (java.io.BufferedReader. (java.io.InputStreamReader. in "UTF-8")))
@@ -510,7 +519,7 @@
                   (let [status (binding [*killed* killed *out* out *err* out]
                                  (try
                                    (if (and (= verb "run") scenario-name command-name)
-                                     (run program scenario-name command-name)
+                                     (run (current-program) scenario-name command-name)
                                      (do (println "usage: run <scenario> <command>") 2))
                                    (catch Throwable t
                                      (when-not @killed (.printStackTrace t out))
@@ -534,9 +543,19 @@
   no library loaded again for a command (Datalevin's drivers spent a median 4.4 s of each start
   loading, 270 s of a timeline's drive phase: PLAN.md's warm runner)."
   [program]
-  (let [server (java.net.ServerSocket. (int commands-port) 64 (java.net.InetAddress/getLoopbackAddress))]
+  (let [program-var (program-var-of program)
+        last-declared (atom program)
+        current-program (fn []
+                          (let [p (if-let [v program-var]
+                                    (let [val @v] (if (map? val) val program))
+                                    program)]
+                            (when (not (identical? p @last-declared))
+                              (reset! last-declared p)
+                              (declare-checks p))
+                            p))
+        server (java.net.ServerSocket. (int commands-port) 64 (java.net.InetAddress/getLoopbackAddress))]
     (doto (Thread. ^Runnable
-                   (fn [] (loop [] (command-start program (.accept server)) (recur)))
+                   (fn [] (loop [] (command-start current-program (.accept server)) (recur)))
                    "det-commands")
       (.setDaemon true)
       (.start))

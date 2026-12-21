@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 const sdk = @import("determinismo");
 const faults = @import("faults.zig");
+const nodes = @import("nodes.zig");
 
 /// The platform's action where a timeline begins at a moment of another (VM.Options
 /// .branch_signal): not a command, no events; the fault injector hears of it (faults.zig).
@@ -203,10 +204,477 @@ fn program_go_release() void {
     _ = linux.write(@intCast(fd), "go\n", 3);
 }
 
+/// Default nREPL port when a Clojure scenario node does not specify `ready.tcp`.
+const default_nrepl_port: u16 = 7888;
+
+/// Extract `<main-ns>` from a packed Clojure program header (`tools/program_pack.zig`:
+/// `clojure.main -m <main-ns> "$@"`). Returns null for native/Zig/jank binaries.
+fn clojure_main_ns_parse(header: []const u8) ?[]const u8 {
+    const marker = "clojure.main -m ";
+    const pos = std.mem.indexOf(u8, header, marker) orelse return null;
+    const rest = header[pos + marker.len ..];
+    var end: usize = 0;
+    while (end < rest.len) : (end += 1) {
+        const c = rest[end];
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '.' or c == '-' or c == '_')
+        {
+            continue;
+        }
+        break;
+    }
+    if (end == 0 or end > 240) return null;
+    return rest[0..end];
+}
+
+const CljEntry = struct { name: []const u8, data: []const u8 };
+
+/// Parse uncompressed (stored) `.clj` workload entries from a `det-program-pack` JAR, skipping
+/// `determinismo/` SDK sources and placing `<main_ns>` last so helper namespaces load first.
+fn zip_entries_clj(arena: std.mem.Allocator, jar: []const u8, main_ns: []const u8) ![]CljEntry {
+    const sig = "\x50\x4b\x03\x04";
+    var pos = std.mem.indexOf(u8, jar, sig) orelse return &.{};
+    var entries: std.ArrayList(CljEntry) = .empty;
+    while (pos + 30 <= jar.len and std.mem.eql(u8, jar[pos..][0..4], sig)) {
+        const method = std.mem.readInt(u16, jar[pos + 8 ..][0..2], .little);
+        const comp_size = std.mem.readInt(u32, jar[pos + 18 ..][0..4], .little);
+        const name_len = std.mem.readInt(u16, jar[pos + 26 ..][0..2], .little);
+        const extra_len = std.mem.readInt(u16, jar[pos + 28 ..][0..2], .little);
+        const data_start = pos + 30 + name_len + extra_len;
+        const data_end = data_start + comp_size;
+        if (data_end > jar.len) break;
+        const name = jar[pos + 30 ..][0..name_len];
+        if (method == 0 and std.mem.endsWith(u8, name, ".clj") and
+            !std.mem.startsWith(u8, name, "determinismo/"))
+        {
+            try entries.append(arena, .{ .name = name, .data = jar[data_start..data_end] });
+        }
+        pos = data_end;
+    }
+    var main_buf: [256]u8 = undefined;
+    const main_path = clj_ns_to_path(&main_buf, main_ns);
+    // Deterministic order: non-main entries alphabetically, then main_path last.
+    std.mem.sort(CljEntry, entries.items, main_path, struct {
+        fn less(mp: []const u8, a: CljEntry, b: CljEntry) bool {
+            const a_main = std.mem.eql(u8, a.name, mp);
+            const b_main = std.mem.eql(u8, b.name, mp);
+            if (a_main != b_main) return !a_main;
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    return entries.items;
+}
+
+fn clj_ns_to_path(buf: *[256]u8, main_ns: []const u8) []const u8 {
+    var i: usize = 0;
+    for (main_ns) |c| {
+        if (i + 4 >= buf.len) break;
+        buf[i] = switch (c) {
+            '-' => '_',
+            '.' => '/',
+            else => c,
+        };
+        i += 1;
+    }
+    @memcpy(buf[i..][0..4], ".clj");
+    return buf[0 .. i + 4];
+}
+
+fn clj_path_to_ns(buf: *[256]u8, path: []const u8) []const u8 {
+    const trimmed = if (std.mem.endsWith(u8, path, ".clj")) path[0 .. path.len - 4] else path;
+    var i: usize = 0;
+    for (trimmed) |c| {
+        if (i >= buf.len) break;
+        buf[i] = switch (c) {
+            '/' => '.',
+            '_' => '-',
+            else => c,
+        };
+        i += 1;
+    }
+    return buf[0..i];
+}
+
+// Minimal bencode helpers (matching guest/runtime/nrepl_relay.zig) for standard nREPL messages.
+fn bencode_value_end(bytes: []const u8, at: usize) error{ Incomplete, BadBencode }!usize {
+    if (at >= bytes.len) return error.Incomplete;
+    switch (bytes[at]) {
+        'i' => {
+            const end = std.mem.indexOfScalarPos(u8, bytes, at, 'e') orelse return error.Incomplete;
+            return end + 1;
+        },
+        'l', 'd' => {
+            var p = at + 1;
+            while (true) {
+                if (p >= bytes.len) return error.Incomplete;
+                if (bytes[p] == 'e') return p + 1;
+                p = try bencode_value_end(bytes, p);
+            }
+        },
+        '0'...'9' => {
+            const colon = std.mem.indexOfScalarPos(u8, bytes, at, ':') orelse return error.Incomplete;
+            const size = std.fmt.parseInt(usize, bytes[at..colon], 10) catch return error.BadBencode;
+            if (colon + 1 + size > bytes.len) return error.Incomplete;
+            return colon + 1 + size;
+        },
+        else => return error.BadBencode,
+    }
+}
+
+fn bencode_string_of(value: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, value, ':') orelse return null;
+    if (colon == 0 or !std.ascii.isDigit(value[0])) return null;
+    return value[colon + 1 ..];
+}
+
+fn bencode_field_string(reply: []const u8, wanted: []const u8) ?[]const u8 {
+    if (reply.len < 2 or reply[0] != 'd') return null;
+    var p: usize = 1;
+    while (p < reply.len and reply[p] != 'e') {
+        const key_end = bencode_value_end(reply, p) catch return null;
+        const key = bencode_string_of(reply[p..key_end]) orelse return null;
+        const val_end = bencode_value_end(reply, key_end) catch return null;
+        if (std.mem.eql(u8, key, wanted)) return bencode_string_of(reply[key_end..val_end]);
+        p = val_end;
+    }
+    return null;
+}
+
+fn bencode_status_has(reply: []const u8, wanted: []const u8) bool {
+    if (reply.len < 2 or reply[0] != 'd') return false;
+    var p: usize = 1;
+    while (p < reply.len and reply[p] != 'e') {
+        const key_end = bencode_value_end(reply, p) catch return false;
+        const key = bencode_string_of(reply[p..key_end]) orelse return false;
+        const val_end = bencode_value_end(reply, key_end) catch return false;
+        if (std.mem.eql(u8, key, "status") and reply[key_end] == 'l') {
+            var item = key_end + 1;
+            while (item < val_end - 1) {
+                const item_end = bencode_value_end(reply, item) catch return false;
+                if (bencode_string_of(reply[item..item_end])) |text| {
+                    if (std.mem.eql(u8, text, wanted)) return true;
+                }
+                item = item_end;
+            }
+        }
+        p = val_end;
+    }
+    return false;
+}
+
+fn bencode_write_str(out: *std.ArrayList(u8), arena: std.mem.Allocator, s: []const u8) !void {
+    var len_buf: [32]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&len_buf, "{d}:", .{s.len}) catch unreachable;
+    try out.appendSlice(arena, prefix);
+    try out.appendSlice(arena, s);
+}
+
+fn socket_write_all(sock: linux.fd_t, data: []const u8) bool {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const w = linux.write(sock, data[sent..].ptr, data.len - sent);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return false;
+        sent += w;
+    }
+    return true;
+}
+
+const NreplReply = struct {
+    ok: bool,
+    new_session: ?[]const u8 = null,
+    err_text: ?[]const u8 = null,
+};
+
+/// Send one bencoded nREPL message and drain replies until `status` contains `"done"`.
+fn nrepl_exchange(
+    arena: std.mem.Allocator,
+    sock: linux.fd_t,
+    rx_buf: *std.ArrayList(u8),
+    rx_start: *usize,
+    message: []const u8,
+) NreplReply {
+    if (!socket_write_all(sock, message)) return .{ .ok = false, .err_text = "write_failed" };
+    var had_err = false;
+    var session: ?[]const u8 = null;
+    var err_text: ?[]const u8 = null;
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        while (true) {
+            const end = bencode_value_end(rx_buf.items, rx_start.*) catch |err| switch (err) {
+                error.Incomplete => break,
+                error.BadBencode => return .{ .ok = false, .err_text = "bad_bencode" },
+            };
+            const reply = rx_buf.items[rx_start.*..end];
+            rx_start.* = end;
+            if (bencode_field_string(reply, "new-session")) |sid| {
+                session = arena.dupe(u8, sid) catch session;
+            }
+            if (bencode_field_string(reply, "ex") != null or
+                bencode_field_string(reply, "root-ex") != null or
+                bencode_status_has(reply, "eval-error"))
+            {
+                had_err = true;
+            }
+            if (bencode_field_string(reply, "err")) |e| {
+                if (err_text == null) err_text = arena.dupe(u8, e) catch null;
+            } else if (bencode_field_string(reply, "ex")) |e| {
+                if (err_text == null) err_text = arena.dupe(u8, e) catch null;
+            }
+            if (bencode_status_has(reply, "done")) {
+                return .{ .ok = !had_err, .new_session = session, .err_text = err_text };
+            }
+        }
+        // Compact consumed prefix before reading more.
+        if (rx_start.* > 0) {
+            const rem = rx_buf.items.len - rx_start.*;
+            if (rem > 0) std.mem.copyForwards(u8, rx_buf.items[0..rem], rx_buf.items[rx_start.*..]);
+            rx_buf.items.len = rem;
+            rx_start.* = 0;
+        }
+        const r = linux.read(sock, &chunk, chunk.len);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) return .{ .ok = false, .err_text = "eof" };
+        rx_buf.appendSlice(arena, chunk[0..r]) catch return .{ .ok = false, .err_text = "oom" };
+    }
+}
+
+const ClojureReloadResult = enum { reloaded, no_server, failed };
+
+/// Reload workload `.clj` entries into `node_name`'s standard nREPL server (`127.0.0.1:<port>`)
+/// using standard nREPL `clone` -> `load-file` -> `close` messages inside the node's netns.
+fn clojure_reload_node(
+    arena: std.mem.Allocator,
+    node_name: []const u8,
+    pid: linux.pid_t,
+    port: u16,
+    entries: []const CljEntry,
+    main_ns: []const u8,
+) ClojureReloadResult {
+    var net_buf: [64]u8 = undefined;
+    const net_path = std.fmt.bufPrintSentinel(&net_buf, "/proc/{d}/ns/net", .{pid}, 0) catch return .failed;
+    const net_raw = linux.open(net_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(net_raw) != .SUCCESS) return .no_server;
+    const net_fd: linux.fd_t = @intCast(net_raw);
+    defer _ = linux.close(net_fd);
+
+    var err_pipe: [2]linux.fd_t = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return .failed;
+
+    const child = linux.fork();
+    if (linux.errno(child) != .SUCCESS) {
+        _ = linux.close(err_pipe[0]);
+        _ = linux.close(err_pipe[1]);
+        return .failed;
+    }
+    if (child == 0) {
+        _ = linux.close(err_pipe[0]);
+        if (linux.errno(linux.setns(net_fd, linux.CLONE.NEWNET)) != .SUCCESS) linux.exit_group(10);
+        const sock_raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(sock_raw) != .SUCCESS) linux.exit_group(11);
+        const sock: linux.fd_t = @intCast(sock_raw);
+        const timeout = linux.timeval{ .sec = 30, .usec = 0 };
+        _ = linux.setsockopt(sock, linux.SOL.SOCKET, linux.SO.RCVTIMEO, @ptrCast(&timeout), @sizeOf(linux.timeval));
+        _ = linux.setsockopt(sock, linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&timeout), @sizeOf(linux.timeval));
+        const addr: linux.sockaddr.in = .{
+            .port = std.mem.nativeToBig(u16, port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        };
+        const conn_res = linux.connect(sock, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+        if (linux.errno(conn_res) != .SUCCESS) {
+            if (linux.errno(conn_res) == .CONNREFUSED) linux.exit_group(2);
+            linux.exit_group(3);
+        }
+
+        var rx_buf: std.ArrayList(u8) = .empty;
+        var rx_start: usize = 0;
+
+        // 1. Standard nREPL clone to obtain a clean session.
+        const clone_res = nrepl_exchange(arena, sock, &rx_buf, &rx_start, "d2:id1:02:op5:clonee");
+        const sid = clone_res.new_session orelse {
+            if (clone_res.err_text) |e| _ = linux.write(err_pipe[1], e.ptr, e.len);
+            linux.exit_group(12);
+        };
+
+        var main_path_buf: [256]u8 = undefined;
+        const main_path = clj_ns_to_path(&main_path_buf, main_ns);
+
+        // 2. Standard nREPL load-file for each workload .clj entry (helpers first, main last).
+        var msg: std.ArrayList(u8) = .empty;
+        for (entries, 0..) |entry, idx| {
+            msg.clearRetainingCapacity();
+            const base = if (std.mem.lastIndexOfScalar(u8, entry.name, '/')) |s| entry.name[s + 1 ..] else entry.name;
+            var id_buf: [32]u8 = undefined;
+            const id_str = std.fmt.bufPrint(&id_buf, "load-{d}", .{idx + 1}) catch "load";
+            // Keys in strict bencode lexicographical order: file, file-name, file-path, id, op, session.
+            msg.appendSlice(arena, "d4:file") catch linux.exit_group(14);
+            bencode_write_str(&msg, arena, entry.data) catch linux.exit_group(14);
+            msg.appendSlice(arena, "9:file-name") catch linux.exit_group(14);
+            bencode_write_str(&msg, arena, base) catch linux.exit_group(14);
+            msg.appendSlice(arena, "9:file-path") catch linux.exit_group(14);
+            bencode_write_str(&msg, arena, entry.name) catch linux.exit_group(14);
+            msg.appendSlice(arena, "2:id") catch linux.exit_group(14);
+            bencode_write_str(&msg, arena, id_str) catch linux.exit_group(14);
+            msg.appendSlice(arena, "2:op9:load-file7:session") catch linux.exit_group(14);
+            bencode_write_str(&msg, arena, sid) catch linux.exit_group(14);
+            msg.append(arena, 'e') catch linux.exit_group(14);
+
+            const res = nrepl_exchange(arena, sock, &rx_buf, &rx_start, msg.items);
+            if (!res.ok) {
+                if (res.err_text) |e| _ = linux.write(err_pipe[1], e.ptr, e.len);
+                _ = linux.close(sock);
+                linux.exit_group(1);
+            }
+
+            // If this is a helper namespace (not main), mark it in *loaded-libs* via standard eval
+            // so `(:require ...)` in main-ns uses the newly loaded namespace instead of stale AOT classes.
+            if (!std.mem.eql(u8, entry.name, main_path)) {
+                var ns_buf: [256]u8 = undefined;
+                const helper_ns = clj_path_to_ns(&ns_buf, entry.name);
+                var code_buf: [384]u8 = undefined;
+                const code = std.fmt.bufPrint(
+                    &code_buf,
+                    "(when (find-ns '{s}) (dosync (commute @#'clojure.core/*loaded-libs* conj '{s})))",
+                    .{ helper_ns, helper_ns },
+                ) catch continue;
+                msg.clearRetainingCapacity();
+                msg.appendSlice(arena, "d4:code") catch continue;
+                bencode_write_str(&msg, arena, code) catch continue;
+                msg.appendSlice(arena, "2:id3:reg2:op4:eval7:session") catch continue;
+                bencode_write_str(&msg, arena, sid) catch continue;
+                msg.append(arena, 'e') catch continue;
+                _ = nrepl_exchange(arena, sock, &rx_buf, &rx_start, msg.items);
+            }
+        }
+
+        // 3. Standard nREPL close.
+        msg.clearRetainingCapacity();
+        msg.appendSlice(arena, "d2:id5:close2:op5:close7:session") catch {};
+        bencode_write_str(&msg, arena, sid) catch {};
+        msg.append(arena, 'e') catch {};
+        _ = nrepl_exchange(arena, sock, &rx_buf, &rx_start, msg.items);
+        _ = linux.close(sock);
+        linux.exit_group(0);
+    }
+
+    _ = linux.close(err_pipe[1]);
+    var err_buf: [1024]u8 = undefined;
+    var err_len: usize = 0;
+    while (err_len < err_buf.len) {
+        const r = linux.read(err_pipe[0], err_buf[err_len..].ptr, err_buf.len - err_len);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        err_len += r;
+    }
+    _ = linux.close(err_pipe[0]);
+    var status: i32 = 0;
+    while (true) {
+        const w = linux.wait4(@intCast(child), &status, 0, null);
+        if (linux.errno(w) == .INTR) continue;
+        break;
+    }
+    const code: u8 = if (linux.W.IFEXITED(@bitCast(status))) linux.W.EXITSTATUS(@bitCast(status)) else 255;
+    if (code == 0) return .reloaded;
+    if (code == 2) return .no_server;
+    sdk.event("program_reload_error", .{
+        .node = node_name,
+        .status = code,
+        .output = std.mem.trimEnd(u8, err_buf[0..err_len], "\r\n"),
+    });
+    return .failed;
+}
+
+fn file_read_all(arena: std.mem.Allocator, path: [:0]const u8, max_bytes: usize) ?[]u8 {
+    const fd_raw = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_raw) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(fd_raw);
+    defer _ = linux.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const r = linux.read(fd, &buf, buf.len);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS) return null;
+        if (r == 0) break;
+        if (out.items.len + r > max_bytes) return null;
+        out.appendSlice(arena, buf[0..r]) catch return null;
+    }
+    return out.items;
+}
+
+/// If `/run/det/program` is a packed Clojure program, reload its `.clj` sources into every
+/// running scenario node's standard nREPL server (`load-file`).
+fn clojure_reload_if_packed() struct { ok: bool, reloaded: u32 } {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = file_read_all(arena, program_override_path, 16 << 20) orelse return .{ .ok = true, .reloaded = 0 };
+    const header = bytes[0..@min(bytes.len, 2048)];
+    const main_ns = clojure_main_ns_parse(header) orelse return .{ .ok = true, .reloaded = 0 };
+    const entries = zip_entries_clj(arena, bytes, main_ns) catch return .{ .ok = false, .reloaded = 0 };
+    if (entries.len == 0) return .{ .ok = false, .reloaded = 0 };
+
+    const system = nodes.system_load(arena) catch return .{ .ok = true, .reloaded = 0 };
+    var seen: [16][]const u8 = undefined;
+    var seen_count: usize = 0;
+    var reloaded: u32 = 0;
+    var ok = true;
+    for (system.scenarios) |scenario| {
+        const node_name = scenario.node orelse continue;
+        var dup = false;
+        for (seen[0..seen_count]) |prev| {
+            if (std.mem.eql(u8, prev, node_name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (seen_count < seen.len) {
+            seen[seen_count] = node_name;
+            seen_count += 1;
+        }
+        const pid = nodes.pid_read(node_name) orelse continue;
+        const port: u16 = blk: {
+            if (system.node(node_name)) |node| {
+                if (node.ready) |ready| {
+                    if (ready.tcp != 0) break :blk ready.tcp;
+                }
+            }
+            break :blk default_nrepl_port;
+        };
+        switch (clojure_reload_node(arena, node_name, pid, port, entries, main_ns)) {
+            .reloaded => reloaded += 1,
+            .no_server => {},
+            .failed => ok = false,
+        }
+    }
+    return .{ .ok = ok, .reloaded = reloaded };
+}
+
+test clojure_main_ns_parse {
+    const sample =
+        \\#!/bin/sh
+        \\exec java -cp "$0:$classpath" clojure.main -m slatedb-clj-workload "$@"
+        \\PK\x03\x04
+    ;
+    try std.testing.expectEqualStrings("slatedb-clj-workload", clojure_main_ns_parse(sample).?);
+    try std.testing.expect(clojure_main_ns_parse("\x7fELF\x02\x01\x01\x00") == null);
+}
+
+test "bencode helpers" {
+    const reply = "d2:id1:011:new-session4:s1236:statusl4:doneee";
+    try std.testing.expectEqual(reply.len, try bencode_value_end(reply, 0));
+    try std.testing.expectEqualStrings("s123", bencode_field_string(reply, "new-session").?);
+    try std.testing.expect(bencode_status_has(reply, "done"));
+    try std.testing.expect(!bencode_status_has(reply, "eval-error"));
+}
+
 /// Stream a replacement test program binary straight from the host over `DET_OP_ACTION`
 /// into `/run/det/program` (atomic rename, mode 0755) without base64 or fork/exec.
 /// Payload `"B"` = setup snapshot (composer parked on FIFO); `"BM"` = mid-timeline branch
 /// point (freezes scenario processes during the atomic swap so no spawn races the rename).
+/// For packed Clojure programs (`det-program-pack`), sends standard nREPL `load-file` messages
+/// to each running scenario node's nREPL server before emitting `program_swapped`.
 fn program_put_stream(device: linux.fd_t, begin: []const u8) void {
     const mid_timeline = std.mem.eql(u8, begin, "BM");
     if (mid_timeline) _ = scenario_pause();
@@ -217,7 +685,7 @@ fn program_put_stream(device: linux.fd_t, begin: []const u8) void {
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
     const fd_raw = linux.open(program_override_part, flags, 0o755);
     if (linux.errno(fd_raw) != .SUCCESS) {
-        sdk.event("program_swapped", .{ .ok = false, .bytes = 0 });
+        sdk.event("program_swapped", .{ .ok = false, .bytes = 0, .reloaded = 0 });
         return;
     }
     const fd: linux.fd_t = @intCast(fd_raw);
@@ -270,7 +738,13 @@ fn program_put_stream(device: linux.fd_t, begin: []const u8) void {
         }
     }
     if (!ok) _ = linux.unlink(program_override_part);
-    sdk.event("program_swapped", .{ .ok = ok, .bytes = total });
+    var reloaded: u32 = 0;
+    if (ok) {
+        const res = clojure_reload_if_packed();
+        reloaded = res.reloaded;
+        if (!res.ok) ok = false;
+    }
+    sdk.event("program_swapped", .{ .ok = ok, .bytes = total, .reloaded = reloaded });
 }
 
 const action_size_max = sdk.message_size_max;

@@ -106,6 +106,7 @@ stop_at_setup_complete: bool,
 /// Stop the run when `det-agent` signals `program_swapped` (after streaming a new binary).
 stop_at_program_swapped: bool = false,
 program_swapped: bool = false,
+program_swapped_ok: bool = false,
 /// Raw binary stream fed to `det-agent` via `DET_OP_ACTION` (`--program-follow`).
 program_stream: ?ProgramStream = null,
 /// Pending `det:branch ...` action to deliver right after a mid-timeline `program_stream` ends.
@@ -828,6 +829,7 @@ pub fn init_from_snapshot(vm: *VM, options: *const Options, snapshot: *const Sna
     assert(vm.branches_offset == snapshot.branches);
     vm.stop_at_program_swapped = options.stop_at_program_swapped;
     vm.program_swapped = false;
+    vm.program_swapped_ok = false;
     vm.program_stream = null;
     vm.branch_signal_after_swap = null;
     if (options.program_stream) |bytes| {
@@ -3198,6 +3200,7 @@ fn handle_request(vm: *VM, address: u64) !void {
                 if (vm.pull_note) |note| note.event(note.context, moment_now.vtime_ns);
                 if (vm.stop_at_program_swapped and std.mem.startsWith(u8, line, "{\"event\":\"program_swapped\"")) {
                     vm.program_swapped = true;
+                    vm.program_swapped_ok = std.mem.indexOf(u8, line, "\"ok\":true") != null;
                 }
                 if (vm.moment_printing) {
                     std.debug.print("[guest @ {d}ns] {s}\n", .{ moment_now.vtime_ns, line });
