@@ -126,16 +126,19 @@ impl StoreState {
     ) -> std::io::Result<Self> {
         let obj_dir = data_dir.join("objects");
         let kv_dir = data_dir.join("kv");
-        fs::create_dir_all(&obj_dir)?;
-        fs::create_dir_all(&kv_dir)?;
+        create_dir_all_durable(&data_dir, &obj_dir)?;
+        create_dir_all_durable(&data_dir, &kv_dir)?;
 
         let mut buckets = BTreeSet::new();
         for b in initial_buckets {
             if is_valid_segment(b) {
-                fs::create_dir_all(obj_dir.join(b))?;
+                create_dir_all_durable(&obj_dir, &obj_dir.join(b))?;
                 buckets.insert(b.clone());
             }
         }
+        sync_dir(&data_dir)?;
+        sync_dir(&obj_dir)?;
+        sync_dir(&kv_dir)?;
         for entry in fs::read_dir(&obj_dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
@@ -193,10 +196,8 @@ impl StoreState {
             ));
         }
         let dir = self.root.join(bucket);
-        fs::create_dir_all(&dir)?;
-        if let Ok(d) = File::open(&self.root) {
-            let _ = d.sync_all();
-        }
+        create_dir_all_durable(&self.root, &dir)?;
+        sync_dir(&self.root)?;
         self.buckets.insert(bucket.to_string());
         Ok(())
     }
@@ -238,7 +239,7 @@ impl StoreState {
         let parent = path
             .parent()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
-        fs::create_dir_all(parent)?;
+        create_dir_all_durable(&self.root, parent)?;
         if let Some((b, _)) = full_key.split_once('/') {
             self.buckets.insert(b.to_string());
         }
@@ -274,9 +275,10 @@ impl StoreState {
             f.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        // Never swallow directory fsync errors: if file_errors fails fsync(parent),
+        // we MUST fail the PUT (500) rather than returning 200 OK for an unsynced rename
+        // that a subsequent power loss would drop.
+        sync_dir(parent)?;
         let etag = md5_hex(data);
         let mtime = Utc::now();
         let meta = ObjMeta {
@@ -355,6 +357,46 @@ fn is_valid_segment(s: &str) -> bool {
         && !s.starts_with('.')
 }
 
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    let d = File::open(dir)?;
+    d.sync_all()
+}
+
+/// Create `dir` (under `anchor`) and fsync every newly created directory and its parent
+/// so strict power-loss disks never drop newly created nested key prefixes.
+fn create_dir_all_durable(anchor: &Path, dir: &Path) -> std::io::Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir.to_path_buf();
+    while !cur.exists() {
+        missing.push(cur.clone());
+        if cur == anchor {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p.to_path_buf(),
+            None => break,
+        }
+    }
+    missing.reverse();
+    for d in &missing {
+        match fs::create_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = d.parent() {
+            if parent.exists() {
+                sync_dir(parent)?;
+            }
+        }
+        sync_dir(d)?;
+    }
+    Ok(())
+}
+
 fn write_file_atomic(dir: &Path, name: &str, data: &[u8], seq: &mut u64) -> std::io::Result<()> {
     *seq += 1;
     let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), *seq));
@@ -368,9 +410,7 @@ fn write_file_atomic(dir: &Path, name: &str, data: &[u8], seq: &mut u64) -> std:
         f.sync_all()?;
     }
     fs::rename(&tmp, &dst)?;
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    sync_dir(dir)?;
     Ok(())
 }
 
