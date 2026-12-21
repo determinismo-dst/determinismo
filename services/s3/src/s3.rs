@@ -109,6 +109,7 @@ pub struct StoreState {
     data_dir: PathBuf,
     root: PathBuf,
     kv_dir: PathBuf,
+    kv_cache: HashMap<String, Vec<u8>>,
     buckets: BTreeSet<String>,
     objects: BTreeMap<String, ObjMeta>, // keyed by "<bucket>/<key>"
     uploads: HashMap<String, MultipartState>,
@@ -157,6 +158,17 @@ impl StoreState {
             }
         }
 
+        let mut kv_cache = HashMap::new();
+        for entry in fs::read_dir(&kv_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_valid_segment(&name) {
+                    kv_cache.insert(name, fs::read(entry.path())?);
+                }
+            }
+        }
+
         let faults_path = data_dir.join("faults.json");
         let faults = if let Ok(bytes) = fs::read(&faults_path) {
             serde_json::from_slice::<FaultConfig>(&bytes).unwrap_or_default()
@@ -171,6 +183,7 @@ impl StoreState {
             data_dir,
             root: obj_dir,
             kv_dir,
+            kv_cache,
             buckets,
             objects,
             uploads: HashMap::new(),
@@ -304,11 +317,18 @@ impl StoreState {
         }
     }
 
-    fn kv_get(&self, name: &str) -> Option<Vec<u8>> {
+    fn kv_get(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         if !is_valid_segment(name) {
-            return None;
+            return Ok(None);
         }
-        fs::read(self.kv_dir.join(name)).ok()
+        if let Some(cached) = self.kv_cache.get(name) {
+            return Ok(Some(cached.clone()));
+        }
+        match fs::read(self.kv_dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn kv_put_if_absent(&mut self, name: &str, data: &[u8]) -> std::io::Result<Result<(), Vec<u8>>> {
@@ -318,11 +338,20 @@ impl StoreState {
                 "invalid kv key",
             ));
         }
+        if let Some(existing) = self.kv_cache.get(name) {
+            return Ok(Err(existing.clone()));
+        }
         let dst = self.kv_dir.join(name);
-        if let Ok(existing) = fs::read(&dst) {
-            return Ok(Err(existing));
+        match fs::read(&dst) {
+            Ok(existing) => {
+                self.kv_cache.insert(name.to_string(), existing.clone());
+                return Ok(Err(existing));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         write_file_atomic(&self.kv_dir, name, data, &mut self.seq)?;
+        self.kv_cache.insert(name.to_string(), data.to_vec());
         Ok(Ok(()))
     }
 
@@ -333,18 +362,19 @@ impl StoreState {
                 "invalid kv key",
             ));
         }
-        write_file_atomic(&self.kv_dir, name, data, &mut self.seq)
+        write_file_atomic(&self.kv_dir, name, data, &mut self.seq)?;
+        self.kv_cache.insert(name.to_string(), data.to_vec());
+        Ok(())
     }
 
     fn kv_delete(&mut self, name: &str) -> bool {
         if !is_valid_segment(name) {
             return false;
         }
-        let existed = fs::remove_file(self.kv_dir.join(name)).is_ok();
-        if let Ok(d) = File::open(&self.kv_dir) {
-            let _ = d.sync_all();
-        }
-        existed
+        let existed_mem = self.kv_cache.remove(name).is_some();
+        let existed_disk = fs::remove_file(self.kv_dir.join(name)).is_ok();
+        let _ = sync_dir(&self.kv_dir);
+        existed_mem || existed_disk
     }
 }
 
@@ -718,12 +748,16 @@ async fn handle(
             Method::GET => {
                 let val = state.lock().unwrap().kv_get(&kv_name);
                 return match val {
-                    Some(bytes) => Ok(Response::builder()
+                    Ok(Some(bytes)) => Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header("Content-Type", "application/octet-stream")
                         .body(Full::new(Bytes::from(bytes)))
                         .unwrap()),
-                    None => Ok(resp(StatusCode::NOT_FOUND, "not found")),
+                    Ok(None) => Ok(resp(StatusCode::NOT_FOUND, "not found")),
+                    Err(e) => Ok(resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("kv read error: {}", e),
+                    )),
                 };
             }
             Method::PUT => {
@@ -746,7 +780,13 @@ async fn handle(
                             .header("Content-Type", "application/octet-stream")
                             .body(Full::new(Bytes::from(existing)))
                             .unwrap()),
-                        Err(e) => Ok(resp(StatusCode::BAD_REQUEST, format!("{}", e))),
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                            Ok(resp(StatusCode::BAD_REQUEST, format!("{}", e)))
+                        }
+                        Err(e) => Ok(resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("kv write error: {}", e),
+                        )),
                     };
                 }
                 let res = state.lock().unwrap().kv_put(&kv_name, &body);
@@ -755,7 +795,13 @@ async fn handle(
                         StatusCode::OK,
                         &serde_json::json!({ "ok": true, "key": kv_name, "bytes": body.len() }),
                     )),
-                    Err(e) => Ok(resp(StatusCode::BAD_REQUEST, format!("{}", e))),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                        Ok(resp(StatusCode::BAD_REQUEST, format!("{}", e)))
+                    }
+                    Err(e) => Ok(resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("kv write error: {}", e),
+                    )),
                 };
             }
             Method::DELETE => {
