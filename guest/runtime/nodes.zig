@@ -1765,7 +1765,9 @@ fn layer_mount(paths: *const Paths, node: *const schema.Resolved) !void {
     // image keeps every block ever written: Scylla's rotating commit log grew five nodes'
     // images to the whole of /run (4 GiB) while their filesystems held 160 MB each, and its
     // writes failed with ENOSPC.
-    try mount(device, paths.layer, "ext4", 0, "data=ordered,noinit_itable,discard");
+    // Not while the disk fails (disk_fail).
+    const options = "data=ordered,noinit_itable";
+    try mount(device, paths.layer, "ext4", 0, if (disk_failing(node.name)) options else options ++ ",discard");
     // Not left mounted on a failure: the next start would mount the disk over it.
     errdefer _ = linux.umount2(paths.layer, 0);
     // The template is small; grown in place to the disk's size, once. Not again: ext4 refuses an
@@ -2033,49 +2035,32 @@ pub const DiskFault = struct {
     file: []const u8 = "",
 };
 
+/// Whether the node's filesystem, mounted, discards the blocks it frees from now on.
+fn layer_discards(paths: *const Paths, discards: bool) !void {
+    try mount("", paths.layer, "", linux.MS.REMOUNT, if (discards) "discard" else "nodiscard");
+}
+
 /// The node's disk fails as `fault` says until disk_heal. Its exit meanwhile is expected.
+///
+/// Its filesystem discards nothing meanwhile: once a journal commit fails, ext4 still discards
+/// what that commit would have freed, and a synced file whose replacement was lost with the
+/// commit read back as zeros (determinismo-workloads' raft, run 5 timelines 63 and 115). A
+/// power loss drops these discards too (crash).
 pub fn disk_fail(name: []const u8, fault: DiskFault) !void {
     var paths: Paths = undefined;
     try paths.init(name);
     const loop = try loop_read(&paths);
-    var parameters_buffer: [128]u8 = undefined;
-    const target: MapperTarget = switch (fault.failure) {
-        // flakey: <device> <offset> <up seconds> <down seconds> [<feature count> <features>]:
-        // never up, down until the table is swapped back.
-        .errors => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
-            &parameters_buffer,
-            "7:{d} 0 0 1",
-            .{loop},
-        ) },
-        .write_errors => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
-            &parameters_buffer,
-            "7:{d} 0 0 1 1 error_writes",
-            .{loop},
-        ) },
-        .lost_writes => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
-            &parameters_buffer,
-            "7:{d} 0 0 1 1 drop_writes",
-            .{loop},
-        ) },
-        .corrupt_reads => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
-            &parameters_buffer,
-            "7:{d} 0 0 1 5 corrupt_bio_byte {d} r {d} 0",
-            .{ loop, @max(fault.corrupt_byte, 1), fault.corrupt_value },
-        ) },
-        .slow => .{ .kind = "delay", .parameters = try std.fmt.bufPrint(
-            &parameters_buffer,
-            "7:{d} 0 {d}",
-            .{ loop, fault.delay_ms },
-        ) },
-    };
     // The fault's table, for a crash meanwhile to put back (disk_table_now).
     var flag_buffer: [path_size_max]u8 = undefined;
     var record_buffer: [disk_record_size]u8 = undefined;
     var extents: [fiemap_extents_max]Extent = undefined;
     const aimed = if (fault.file.len > 0) try file_extents(&paths, fault.file, &extents) else &.{};
     if (fault.file.len > 0 and aimed.len == 0) return error.FileNotOnDisk;
+    var parameters_buffer: [disk_parameters_size]u8 = undefined;
+    const target = try disk_fault_target(&parameters_buffer, &fault, loop, 0);
+    const unwritable = if (aimed.len > 0 and fault.failure == .write_errors) try unwritable_attach() else null;
     const record = if (aimed.len > 0)
-        try aimed_record(&record_buffer, loop, target, aimed)
+        try aimed_record(&record_buffer, &fault, loop, unwritable, aimed)
     else
         try std.fmt.bufPrint(&record_buffer, "{s} {s}", .{ target.kind, target.parameters });
     try file_write(try disk_failing_path(&flag_buffer, &paths), record);
@@ -2087,8 +2072,61 @@ pub fn disk_fail(name: []const u8, fault: DiskFault) !void {
     // Its reads named from before the table fails them (a read just before is named too: never
     // one missed).
     if (fault.failure == .corrupt_reads) disk_reads_trace_start(name, &paths, mapper, fault.file, aimed, @max(fault.corrupt_byte, 1));
+    if (exists(paths.mounted)) try layer_discards(&paths, false);
     try mapper_table(mapper, table);
     sdk.event("node_disk_fail", .{ .node = name, .failure = fault.failure, .file = fault.file, .extents = aimed.len });
+}
+
+const disk_parameters_size = 128;
+
+/// The target that fails the disk from sector `from` on.
+fn disk_fault_target(buffer: *[disk_parameters_size]u8, fault: *const DiskFault, loop: u32, from: u64) !MapperTarget {
+    return switch (fault.failure) {
+        // flakey: <device> <offset> <up seconds> <down seconds> [<feature count> <features>]:
+        // never up, down until the table is swapped back.
+        .errors => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} 0 1",
+            .{ loop, from },
+        ) },
+        .write_errors => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} 0 1 1 error_writes",
+            .{ loop, from },
+        ) },
+        .lost_writes => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} 0 1 1 drop_writes",
+            .{ loop, from },
+        ) },
+        .corrupt_reads => .{ .kind = "flakey", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} 0 1 5 corrupt_bio_byte {d} r {d} 0",
+            .{ loop, from, @max(fault.corrupt_byte, 1), fault.corrupt_value },
+        ) },
+        .slow => .{ .kind = "delay", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} {d}",
+            .{ loop, from, fault.delay_ms },
+        ) },
+    };
+}
+
+/// The target that fails one file's blocks from sector `from` on, and not the disk's flushes.
+/// The mapper sends a flush to every segment, and flakey fails it as it fails writes: any
+/// file's fsync failed with the aimed one's, and the journal's commit, the whole filesystem
+/// read-only at once. `error` is sent none; `delay` takes reads, writes and flushes to a device
+/// each, writes here to one that refuses them.
+fn disk_aimed_target(buffer: *[disk_parameters_size]u8, fault: *const DiskFault, loop: u32, unwritable: ?DeviceNumber, from: u64) !MapperTarget {
+    return switch (fault.failure) {
+        .errors => .{ .kind = "error", .parameters = try std.fmt.bufPrint(buffer, "7:{d} {d}", .{ loop, from }) },
+        .write_errors => .{ .kind = "delay", .parameters = try std.fmt.bufPrint(
+            buffer,
+            "7:{d} {d} 0 {d}:{d} {d} 0 7:{d} {d} 0",
+            .{ loop, from, unwritable.?.major, unwritable.?.minor, from, loop, from },
+        ) },
+        .lost_writes, .corrupt_reads, .slow => disk_fault_target(buffer, fault, loop, from),
+    };
 }
 
 /// A file of the node's to aim a disk fault at, drawn (`fault.disk_file`) among the regular files
@@ -2497,21 +2535,16 @@ fn file_extents(paths: *const Paths, file: []const u8, out: *[fiemap_extents_max
 /// The aimed table, recorded: `aimed_prefix`, then a line a segment, "<start> <length> <kind>
 /// <parameters>": the failing target over each of the file's extents (its device offset the
 /// segment's own), linear over the rest.
-fn aimed_record(buffer: []u8, loop: u32, target: MapperTarget, extents: []const Extent) ![]const u8 {
+fn aimed_record(buffer: []u8, fault: *const DiskFault, loop: u32, unwritable: ?DeviceNumber, extents: []const Extent) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
     try writer.writeAll(aimed_prefix);
-    // The failing target's parameters after its device and offset ("7:<loop> 0 ...").
-    var head_buffer: [32]u8 = undefined;
-    const head = try std.fmt.bufPrint(&head_buffer, "7:{d} 0", .{loop});
-    if (!std.mem.startsWith(u8, target.parameters, head)) return error.UnaimableTarget;
-    const rest = std.mem.trimStart(u8, target.parameters[head.len..], " ");
     const total = durable_size / 512;
     var at: u64 = 0;
     for (extents) |extent| {
         if (extent.start > at) try writer.print("{d} {d} linear 7:{d} {d}\n", .{ at, extent.start - at, loop, at });
-        try writer.print("{d} {d} {s} 7:{d} {d}{s}{s}\n", .{
-            extent.start, extent.count, target.kind, loop, extent.start, if (rest.len > 0) " " else "", rest,
-        });
+        var parameters_buffer: [disk_parameters_size]u8 = undefined;
+        const target = try disk_aimed_target(&parameters_buffer, fault, loop, unwritable, extent.start);
+        try writer.print("{d} {d} {s} {s}\n", .{ extent.start, extent.count, target.kind, target.parameters });
         at = extent.start + extent.count;
     }
     if (at < total) try writer.print("{d} {d} linear 7:{d} {d}\n", .{ at, total - at, loop, at });
@@ -2521,17 +2554,33 @@ fn aimed_record(buffer: []u8, loop: u32, target: MapperTarget, extents: []const 
 test aimed_record {
     var buffer: [1024]u8 = undefined;
     const extents = [_]Extent{ .{ .start = 100, .count = 8 }, .{ .start = 400, .count = 16 } };
-    const record = try aimed_record(&buffer, 3, .{ .kind = "flakey", .parameters = "7:3 0 0 1 1 error_writes" }, &extents);
-    const total = durable_size / 512;
-    var expected_buffer: [1024]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "aimed\n0 100 linear 7:3 0\n100 8 flakey 7:3 100 0 1 1 error_writes\n" ++
-        "108 292 linear 7:3 108\n400 16 flakey 7:3 400 0 1 1 error_writes\n416 {d} linear 7:3 416\n", .{total - 416});
-    try std.testing.expectEqualStrings(expected, record);
+    const unwritable: DeviceNumber = .{ .major = 254, .minor = 9 };
+    const cases = [_]struct { failure: DiskFailure, first: []const u8, second: []const u8 }{
+        .{
+            .failure = .write_errors,
+            .first = "delay 7:3 100 0 254:9 100 0 7:3 100 0",
+            .second = "delay 7:3 400 0 254:9 400 0 7:3 400 0",
+        },
+        .{ .failure = .errors, .first = "error 7:3 100", .second = "error 7:3 400" },
+        .{
+            .failure = .lost_writes,
+            .first = "flakey 7:3 100 0 1 1 drop_writes",
+            .second = "flakey 7:3 400 0 1 1 drop_writes",
+        },
+    };
+    for (cases) |case| {
+        const record = try aimed_record(&buffer, &.{ .failure = case.failure }, 3, unwritable, &extents);
+        var expected_buffer: [1024]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&expected_buffer, "aimed\n0 100 linear 7:3 0\n100 8 {s}\n" ++
+            "108 292 linear 7:3 108\n400 16 {s}\n416 {d} linear 7:3 416\n", .{ case.first, case.second, durable_size / 512 - 416 });
+        try std.testing.expectEqualStrings(expected, record);
+    }
 }
 
 /// The node's disk works again. True when the node must start again (the caller starts it):
 /// it exited, or its filesystem gave up (ext4 remounts read-only when its journal fails); it
 /// is then stopped, and its disk unmounted (mounted afresh at the start: the journal replays).
+/// One that runs on discards again only once it has committed: what it freed is then free.
 pub fn disk_heal(name: []const u8) !bool {
     var paths: Paths = undefined;
     try paths.init(name);
@@ -2545,7 +2594,10 @@ pub fn disk_heal(name: []const u8) !bool {
     try mapper_table(mapper, try disk_baseline_target(&parameters_buffer, loop));
     disk_reads_trace_stop(&paths); // After the table heals: a read just before it is named too.
     sdk.event("node_disk_heal", .{ .node = name });
-    if (pid_read(name) != null and layer_writable(&paths)) return false;
+    if (pid_read(name) != null and layer_commits(&paths)) {
+        try layer_discards(&paths, true);
+        return false;
+    }
     try kill(name);
     if (exists(paths.mounted)) try layer_unmount(&paths);
     return true;
@@ -2623,13 +2675,25 @@ fn loop_read(paths: *const Paths) !u32 {
 /// able to start again later (ParticleDB's smoke run 349: "fault_restart_failed: OpenFailed",
 /// /etc/hosts unwritable, 112 of 327 timelines' final reads reaching no node).
 fn layer_writable(paths: *const Paths) bool {
+    return layer_probe(paths, .{ .commit = false });
+}
+
+/// Whether the node's layer takes writes and its journal commits them: the file synced too. A
+/// commit that failed while the disk did may not have aborted the journal yet; every commit
+/// before one that succeeds did.
+fn layer_commits(paths: *const Paths) bool {
+    return layer_probe(paths, .{ .commit = true });
+}
+
+fn layer_probe(paths: *const Paths, options: struct { commit: bool }) bool {
     var path_buffer: [path_size_max]u8 = undefined;
     const probe = print_z(&path_buffer, "{s}/.det-writable", .{paths.layer}) catch return false;
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
     const fd = linux.open(probe, flags, 0o600);
     if (linux.errno(fd) != .SUCCESS) return false;
+    const committed = !options.commit or linux.errno(linux.fsync(@intCast(fd))) == .SUCCESS;
     _ = linux.close(@intCast(fd));
-    return linux.errno(linux.unlink(probe)) == .SUCCESS;
+    return linux.errno(linux.unlink(probe)) == .SUCCESS and committed;
 }
 
 /// devtmpfs creates the device node as the device appears.
@@ -2753,8 +2817,34 @@ fn mapper_attach(node: []const u8, loop: u32) !u32 {
         try mapper_table(name, try disk_baseline_target(&parameters_buffer, loop));
         break :blk try mapper_call(dm_dev_status, name, 0, null);
     };
-    // The kernel's huge_encode_dev: minor bits 0-7, then 20 and up.
-    return @intCast((dev & 0xff) | ((dev >> 12) & 0xfff00));
+    return DeviceNumber.decode(dev).minor;
+}
+
+const DeviceNumber = struct {
+    major: u32,
+    minor: u32,
+
+    /// From the kernel's huge_encode_dev: major bits 8-19, minor bits 0-7, then 20 and up.
+    fn decode(dev: u64) DeviceNumber {
+        return .{ .major = @intCast((dev >> 8) & 0xfff), .minor = @intCast((dev & 0xff) | ((dev >> 12) & 0xfff00)) };
+    }
+};
+
+test "a device number is decoded" {
+    try std.testing.expectEqual(DeviceNumber{ .major = 254, .minor = 9 }, DeviceNumber.decode(0xfe09));
+    try std.testing.expectEqual(DeviceNumber{ .major = 254, .minor = 256 + 9 }, DeviceNumber.decode(0x10fe09));
+}
+
+/// A device as large as a disk that fails whatever it is asked, made at the first fault that
+/// needs it.
+fn unwritable_attach() !DeviceNumber {
+    const name = "det.unwritable";
+    const dev = mapper_call(dm_dev_status, name, 0, null) catch blk: {
+        _ = try mapper_call(dm_dev_create, name, 0, null);
+        try mapper_table(name, .{ .kind = "error", .parameters = "" });
+        break :blk try mapper_call(dm_dev_status, name, 0, null);
+    };
+    return .decode(dev);
 }
 
 /// Loads `target` over the whole disk and swaps it in. One process at a time: a load fills the

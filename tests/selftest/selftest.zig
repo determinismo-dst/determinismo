@@ -1495,6 +1495,8 @@ fn disk_faults(context: *System.Context) !void {
     try rewrite_power_loss(&echo, true);
     try aimed_corruption(&echo);
     rmw_corruption(&echo);
+    aimed_write_errors(&echo);
+    try replaced_as_the_disk_fails(&echo);
     // A file renamed into place by a process gone at once, never synced: the guest's rename
     // tracer finds its node by the path (the e2e check counts node_rename_unsynced).
     _ = echo.exec(&.{ "/bin/det-selftest-node", "rename-unsynced", "/data/renamed-exec" }) catch 1;
@@ -1573,6 +1575,60 @@ fn rmw_corruption(echo: *const sdk.Node) void {
     sdk.event("rmw_checked", .{ .written = written, .merged = merged, .foreign = foreign });
 }
 
+/// A disk fault aimed at one file's writes: that file's sync fails, and the rest of the disk
+/// works, the journal's commits and the flushes of other files' syncs with it. One flush failing
+/// with the aimed segment aborted the journal, and the whole filesystem went read-only.
+fn aimed_write_errors(echo: *const sdk.Node) void {
+    const written = page_write(echo, "/data/failing") and page_write(echo, "/data/replaced") and
+        page_write(echo, "/data/replaced.tmp");
+    const fault_ms = 2000;
+    sdk.fault(.{
+        .kind = "disk",
+        .node = echo.name,
+        .failure = "write_errors",
+        .file = "data/failing",
+        .duration_ms = fault_ms,
+    });
+    sdk.sleep_ms(100); // The injector applies it.
+    const refused = !byte_write(echo, "/data/failing");
+    const beside = synced_write(echo, "/data/beside-failing");
+    const replaced = page_replace(echo, "/data/replaced");
+    sdk.sleep_ms(fault_ms); // Over: the disk healthy again.
+    var buffer: [32]u8 = undefined;
+    const found = page_check(echo, "/data/replaced", &buffer);
+    const healed = byte_write(echo, "/data/failing");
+    sdk.always(written and refused and beside and replaced and healed and std.mem.eql(u8, found, "intact"), "a disk fault aimed at one file fails its writes alone, until it heals", .{
+        .written = written,
+        .refused = refused,
+        .beside = beside,
+        .replaced = replaced,
+        .found = found,
+        .healed = healed,
+    });
+}
+
+/// A file replaced by a synced one, over and over, as the whole disk fails: a replacement's
+/// commit is lost, and the file is there, whole. ext4 discarded the blocks the lost commit would
+/// have freed once the disk was healthy again, and the file read back as zeros.
+fn replaced_as_the_disk_fails(echo: *const sdk.Node) !void {
+    for (0..10) |round| {
+        const written = page_write(echo, "/data/replaced");
+        const fault_ms: u32 = 1 + 2 * @as(u32, @intCast(round));
+        sdk.fault(.{ .kind = "disk", .node = echo.name, .failure = "errors", .duration_ms = fault_ms });
+        const status = echo.exec(&.{ "/bin/det-selftest-node", "page-replace-until-refused", "/data/replaced", "1000" }) catch null;
+        sdk.sleep_ms(200); // Over: the node started again.
+        try sdk.retry(100, 100, answers, .{echo.address});
+        var buffer: [32]u8 = undefined;
+        const found = page_check(echo, "/data/replaced", &buffer);
+        sdk.always(written and std.mem.eql(u8, found, "intact"), "a file replaced as the disk fails is the old one or the new one", .{
+            .round = round,
+            .written = written,
+            .status = status,
+            .found = found,
+        });
+    }
+}
+
 /// Whether the node's corrupt_reads tracer (its tracefs instance, guest/runtime/nodes.zig's
 /// disk_reads_instance) exists.
 fn reads_tracer_exists(node: *const sdk.Node) bool {
@@ -1583,6 +1639,17 @@ fn reads_tracer_exists(node: *const sdk.Node) bool {
 
 fn page_write(node: *const sdk.Node, path: []const u8) bool {
     const status = node.exec(&.{ "/bin/det-selftest-node", "page-write", path }) catch return false;
+    return status == 0;
+}
+
+fn page_replace(node: *const sdk.Node, path: []const u8) bool {
+    const status = node.exec(&.{ "/bin/det-selftest-node", "page-replace", path }) catch return false;
+    return status == 0;
+}
+
+/// One byte of the file's page written in place and synced: whether the disk took it.
+fn byte_write(node: *const sdk.Node, path: []const u8) bool {
+    const status = node.exec(&.{ "/bin/det-selftest-node", "byte-write", path, "100" }) catch return false;
     return status == 0;
 }
 

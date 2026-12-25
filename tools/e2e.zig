@@ -7707,6 +7707,10 @@ fn check_disk(context: *Context) !void {
     const aimed_passes = has_lines(report, &.{
         "PASS always                hit in    3/3 branches, failing in    0  a disk fault aimed at one " ++
             "file corrupts its reads alone, until it heals",
+        "PASS always                hit in    3/3 branches, failing in    0  a disk fault aimed at one " ++
+            "file fails its writes alone, until it heals",
+        "PASS always                hit in    3/3 branches, failing in    0  a file replaced as the " ++
+            "disk fails is the old one or the new one",
         "PASS always                hit in    3/3 branches, failing in    0  a corrupt_reads fault's " ++
             "read tracer is gone once it heals",
     });

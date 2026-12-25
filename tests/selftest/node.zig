@@ -163,6 +163,24 @@ pub fn main(init: std.process.Init) !void {
         }
         linux.exit_group(if (synced) 0 else 1);
     }
+    if (arguments.len == 3 and std.mem.eql(u8, arguments[1], "page-replace")) {
+        // `<path>.tmp` (a page-write's) renamed over `<path>`, the directory synced.
+        page_replace(arguments[2]) catch linux.exit_group(1);
+        linux.exit_group(0);
+    }
+    if (arguments.len == 4 and std.mem.eql(u8, arguments[1], "page-replace-until-refused")) {
+        // The file replaced by a synced page of 'a' over and over (a manifest's way), at most
+        // `ms`: 0 once the disk refused it.
+        const page: [page_size]u8 = @splat('a');
+        const end_ns = clock_ns(.MONOTONIC) + std.time.ns_per_ms * (std.fmt.parseInt(i128, arguments[3], 10) catch linux.exit_group(2));
+        var temporary_buffer: [256]u8 = undefined;
+        const temporary = std.fmt.bufPrintSentinel(&temporary_buffer, "{s}.tmp", .{arguments[2]}, 0) catch linux.exit_group(2);
+        while (clock_ns(.MONOTONIC) < end_ns) {
+            synced_write(temporary, &page) catch linux.exit_group(0);
+            page_replace(arguments[2]) catch linux.exit_group(0);
+        }
+        linux.exit_group(1);
+    }
     if (arguments.len == 3 and std.mem.eql(u8, arguments[1], "page-check")) {
         // The page read from the disk itself (O_DIRECT: not the page cache, where a corrupted
         // read never shows): "intact" (all 'a'), else "corrupt <bytes changed>".
@@ -622,6 +640,16 @@ fn rename_unsynced(path: []const u8) !void {
     const file = try file_create(temporary, "renamed, never synced\n");
     _ = linux.close(file);
     if (linux.errno(linux.rename(temporary, final)) != .SUCCESS) return error.Rename;
+}
+
+fn page_replace(path: [*:0]const u8) !void {
+    var temporary_buffer: [256]u8 = undefined;
+    const temporary = try std.fmt.bufPrintSentinel(&temporary_buffer, "{s}.tmp", .{path}, 0);
+    if (linux.errno(linux.rename(temporary, path)) != .SUCCESS) return error.Rename;
+    const directory = linux.open("/data", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(directory) != .SUCCESS) return error.Open;
+    defer _ = linux.close(@intCast(directory));
+    if (linux.errno(linux.fsync(@intCast(directory))) != .SUCCESS) return error.Fsync;
 }
 
 /// The file written and synced, then its directory (/data) synced: durable once it returns.
