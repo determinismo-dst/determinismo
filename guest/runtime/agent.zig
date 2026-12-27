@@ -1062,8 +1062,8 @@ fn frozen_run(command: [:0]const u8, id: u32) void {
         _ = linux.nanosleep(&pause, null);
     }
     run(command, id, false);
-    for (cgroups) |cgroup| freeze_write(cgroup, "0");
-    _ = procs_move(held_cgroup ++ "/cgroup.procs", root_procs, false);
+    freeze_write(nodes_cgroup, "0");
+    _ = procs_move_out(held_cgroup, root_procs);
 }
 
 /// The scenario's processes moved into scenario_cgroup and frozen: how many.
@@ -1085,10 +1085,73 @@ fn scenario_pause() u32 {
     return moved;
 }
 
-/// Thawed and moved back: how many.
+/// Moved back to the root cgroup while still frozen, then thawed: how many.
+/// Moving before writing `cgroup.freeze = 0` (and moving non-root-pidns processes first) closes a
+/// race where thawing `det-faults` first let it move a freshly-cloned node child into `/nodes/<n>`
+/// only for a stale `procs_move` write to yank that node back into root cgroup `0::/` (breaking
+/// `pid_in_cgroup` and permanently skipping peer veth creation on subsequent restarts).
 fn scenario_resume() u32 {
-    freeze_write(scenario_cgroup, "0");
-    return procs_move(scenario_cgroup ++ "/cgroup.procs", root_procs, false);
+    return procs_move_out(scenario_cgroup, root_procs);
+}
+
+fn pid_ns_ino(pid: linux.pid_t) ?u64 {
+    var path_buffer: [32]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/ns/pid", .{pid}, 0) catch return null;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st)) != .SUCCESS) return null;
+    return st.ino;
+}
+
+/// Whether `pid` lives in det-init's (PID 1's) PID namespace. A freshly-cloned node process
+/// (`CLONE_NEWPID`) still has comm `"det-faults"` while waiting on its startup pipe before
+/// `cgroup_join` and `execve`, so excluding child PID namespaces prevents `scenario_pause` from
+/// sweeping a starting node into `scenario_cgroup`.
+fn in_root_pidns(pid: linux.pid_t) bool {
+    const init_ino = pid_ns_ino(1) orelse return true;
+    const target_ino = pid_ns_ino(pid) orelse return false;
+    return target_ino == init_ino;
+}
+
+/// Moves every process out of a frozen cgroup back to `to` while `from_cgroup` stays frozen
+/// (so migrating into an unfrozen `to` atomically moves and thaws each task without letting
+/// `det-faults` run while a sibling PID is still queued), then clears `cgroup.freeze`.
+fn procs_move_out(from_cgroup: []const u8, to: [:0]const u8) u32 {
+    var from_buf: [96]u8 = undefined;
+    const from = std.fmt.bufPrintSentinel(&from_buf, "{s}/cgroup.procs", .{from_cgroup}, 0) catch {
+        freeze_write(from_cgroup, "0");
+        return 0;
+    };
+    var moved: u32 = 0;
+    // Pass 1: move any child-pidns tasks first while root-pidns managers (det-faults) stay frozen.
+    moved += procs_move_filtered(from, to, .non_root_pidns_only);
+    // Pass 2: move all remaining tasks while the cgroup is still frozen.
+    moved += procs_move_filtered(from, to, .all);
+    freeze_write(from_cgroup, "0");
+    // Drain any stray task that failed migration while frozen.
+    moved += procs_move_filtered(from, to, .all);
+    return moved;
+}
+
+const MoveFilter = enum { all, non_root_pidns_only };
+
+fn procs_move_filtered(from: [:0]const u8, to: [:0]const u8, filter: MoveFilter) u32 {
+    var list_buffer: [64 * 1024]u8 = undefined;
+    const fd = linux.open(from, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return 0;
+    const size = linux.read(@intCast(fd), &list_buffer, list_buffer.len);
+    _ = linux.close(@intCast(fd));
+    if (linux.errno(size) != .SUCCESS) return 0;
+    const target = linux.open(to, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(target) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(target));
+    var moved: u32 = 0;
+    var lines = std.mem.tokenizeScalar(u8, list_buffer[0..size], '\n');
+    while (lines.next()) |line| {
+        const pid = std.fmt.parseInt(linux.pid_t, line, 10) catch continue;
+        if (filter == .non_root_pidns_only and in_root_pidns(pid)) continue;
+        if (linux.errno(linux.write(@intCast(target), line.ptr, line.len)) == .SUCCESS) moved += 1;
+    }
+    return moved;
 }
 
 /// The root cgroup's processes that are the scenario's (scenario_of) moved into scenario_cgroup.
@@ -1114,6 +1177,7 @@ fn scenario_procs_move() u32 {
 
 /// Whether `pid` or one of its parents (a few generations up) is one of scenario_comms.
 fn scenario_of(pid: linux.pid_t) bool {
+    if (!in_root_pidns(pid)) return false;
     var current = pid;
     for (0..16) |_| {
         var comm_buffer: [32]u8 = undefined;

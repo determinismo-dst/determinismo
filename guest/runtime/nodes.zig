@@ -313,6 +313,9 @@ pub fn start(
     _ = linux.write(sync[1], "g", 1);
     var byte: [1]u8 = undefined;
     _ = linux.read(running[0], &byte, 1); // End of file: it runs the node's program (or died).
+    // Re-assert cgroup membership before recording the pidfile so no concurrent freeze/thaw
+    // migration can leave a started node stranded outside its cgroup.
+    if (!pid_in_cgroup(pid, paths.cgroup)) try cgroup_join(&paths, pid);
     try file_write(paths.pid, try std.fmt.allocPrint(arena, "{d}\n", .{pid}));
     sdk.event("node_start", .{ .node = node.name, .pid = pid });
     relist(system, node);
