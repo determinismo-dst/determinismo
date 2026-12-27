@@ -42,6 +42,23 @@ find it up, compiled, its middleware loaded.
 A fault kind of the program's own is a function in its `:custom-faults` (tests/repl's rolling
 restart): the fault injector picks it with its own decisions and runs it in the program's node.
 
+## Live workload hot-reload during exploration (`program_follow`)
+
+When a run is launched with `"program_follow": true` in `POST /runs` (or `--program-follow` on
+`explore`), you do not even need to open a manual session or restart the run to hot-reload your
+Clojure workload:
+
+1. Edit your `.clj` workload sources and re-run your `det-program-pack` script (or upload via
+   `PUT /programs/<name>`).
+2. Before subsequent root and mid-timeline branches, the explorer streams the updated packed
+   program into `/run/det/program` without rebooting setup.
+3. `det-agent` detects the packed Clojure program, unpacks its `.clj` sources, calls standard
+   nREPL `load-file` into the warm client node's nREPL server (port from `:ready {:tcp ...}`),
+   and refreshes `/run/det/commands.json` dynamically so new or changed drivers take effect right
+   away.
+4. Every branch's tape records the exact content-hashed binary kept under `artifacts/`, so every
+   branch replays bit-for-bit deterministically.
+
 ## From any Clojure REPL
 
 `cider-jack-in` in a project with `sdk/clojure` on its classpath; `determinismo.session` drives

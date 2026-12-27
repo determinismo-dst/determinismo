@@ -5,6 +5,36 @@ exactly, results are JSON, and a Model Context Protocol server exposes the main 
 
 ## Connect
 
+**Start `determinismo serve` first** (with `--ui src/ui/index.html --failure-snapshots --failure-analysis`)
+and launch explorations through `POST /runs` (or `determinismo runs start`) rather than running
+standalone `determinismo explore` CLI commands: that gives you the live web UI (`http://127.0.0.1:7878`),
+live DuckDB queries, automatic failure snapshots & causality analysis, guest nREPL sessions, and
+live workload/strategy hot-reloading (`program_follow` + `strategy_follow`) from branch 0.
+
+```sh
+# 1. Start serve (UI + API + failure snapshots & analysis):
+determinismo serve \
+  --listen 127.0.0.1:7878 \
+  --data ~/.determinismo \
+  --ui src/ui/index.html \
+  --failure-snapshots --failure-analysis \
+  --kernel <vmlinuz> --initrd <base.cpio> --memory-mib 2048
+
+# 2. Launch a hot-reloadable run via POST /runs (prefer program_follow + strategy_follow):
+curl -s -X POST http://127.0.0.1:7878/runs -H 'Content-Type: application/json' -d '{
+  "program": "/abs/path/to/my-workload",
+  "scenario": "default",
+  "strategy": "tcp://127.0.0.1:9100",
+  "program_follow": true,
+  "strategy_follow": true,
+  "time_budget": "1h",
+  "jobs": 6,
+  "verify_replays": 5
+}'
+```
+
+For MCP clients:
+
 ```
 determinismo mcp --kernel <vmlinuz> --initrd <base.cpio> --memory-mib 2048 --cache <dir>
 ```
@@ -32,6 +62,25 @@ determinismo runs exec 32 9 --until 'assert.message="..." assert.condition=false
 determinismo runs start --program zig-out/bin/bank-test --scenario bank --time-budget 1h
 determinismo runs stop 24
 ```
+
+### Live hot-reloading during a run (`program_follow` & `strategy_follow`)
+
+- **Workload hot-reload (`"program_follow": true`, CLI `--program-follow` / `--program-follow-path`, or `PUT /programs/<name>`):**
+  Parks `det-composer` right after `setup_complete` (`det.program_follow=1`) and watches the host
+  test program path (or `@<name>` upload). Whenever you rebuild a Zig test binary or repack a
+  Clojure workload (`det-program-pack`), determinismo streams the new bytes into `/run/det/program`
+  for subsequent **root AND mid-timeline branches** without rebooting setup:
+  - For **native Zig workloads**, `det-agent` runs `--describe` and atomically refreshes `/run/det/commands.json`
+    so newly added/modified drivers take effect immediately.
+  - For **packed Clojure workloads** (`det-program-pack`), `det-agent` automatically unpacks the
+    updated `.clj` sources, calls standard nREPL `load-file` into every running scenario node's
+    warm nREPL server (using the node's `:ready {:tcp <port>}`), and refreshes `/run/det/commands.json`.
+  - Every branch tape records the exact content-hashed binary kept under `artifacts/`, preserving
+    bit-for-bit deterministic replay.
+- **Strategy hot-reload (`"strategy_follow": true`, CLI `--strategy-follow`, or live TCP server `--strategy tcp://127.0.0.1:9100`):**
+  Uploads (`PUT /strategies/<name>`, `@<name>`) or a live host strategy daemon reload between
+  generations/timelines without resetting the Go-Explore tree, behavior rarity counts, or VM snapshots.
+  Each tape records the exact strategy version/bytes that drove it.
 
 `--url http://host:port` or `DETERMINISMO_URL` for a serve elsewhere (127.0.0.1:7878 by default).
 Why a run is slow, or slowed down: `curl <serve>/runs/24/activity`, by minute of wall time its

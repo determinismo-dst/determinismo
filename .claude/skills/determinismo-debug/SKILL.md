@@ -6,7 +6,11 @@ description: Investigate a failing determinismo property - query the multiverse,
 # Debugging a determinismo failure
 
 Every timeline replays exactly, so a failure is evidence, not flakiness. Follow
-`docs/AGENTS.md` ("A debugging loop that works"); in short:
+`docs/AGENTS.md` ("A debugging loop that works"). Prefer running explorations through
+`determinismo serve --ui src/ui/index.html --failure-snapshots --failure-analysis` with
+`"program_follow": true` and `"strategy_follow": true` in `POST /runs` so failing timelines get
+live UI visibility, automatic failure snapshots/causality, guest nREPL sessions, and zero-restart
+workload/strategy hot-reload; in short:
 
 1. **Read the summary**: each failing property names an example branch (`--branch N`) and,
    when the SDK sent it, the assertion's place in the code (file:line function).

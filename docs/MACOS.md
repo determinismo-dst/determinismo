@@ -71,22 +71,47 @@ To override the detected container tool, set `DETERMINISMO_CONTAINER_TOOL=docker
 
 ## 4. Explore, serve, and analyze
 
+Always start `determinismo serve` first (with `--ui`, `--failure-snapshots`, and `--failure-analysis`)
+and submit runs through `POST /runs` with `"program_follow": true` and `"strategy_follow": true`
+so the live web UI, DuckDB queries, failure snapshots/causality, guest nREPL sessions, and
+zero-restart workload/strategy hot-reloading are active from branch 0:
+
 ```sh
-# Start the web UI + API server:
+# 1. Start the web UI + API server (http://127.0.0.1:7878):
 ./zig-out/bin/determinismo serve \
-  --listen 127.0.0.1:8082 \
+  --listen 127.0.0.1:7878 \
   --data ~/.determinismo-mac \
+  --ui src/ui/index.html \
+  --failure-snapshots \
+  --failure-analysis \
   --kernel .macos-hvf/Image \
   --initrd .macos-hvf/base-arm64.cpio \
-  --memory-mib 1024
+  --memory-mib 1536
 
-# Run a multi-worker exploration:
+# 2. Launch a hot-reloadable multi-worker exploration via POST /runs:
+curl -s -X POST http://127.0.0.1:7878/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "program": "/abs/path/to/my-workload",
+    "scenario": "default",
+    "strategy": "tcp://127.0.0.1:9100",
+    "program_follow": true,
+    "strategy_follow": true,
+    "timeline": "150s",
+    "generation": 16,
+    "jobs": 6,
+    "time_budget": "1h",
+    "verify_replays": 5
+  }'
+
+# (For quick standalone CLI runs without serve, pass --program-follow / --strategy-follow too:)
 ./zig-out/bin/determinismo explore \
   --data ~/.determinismo-mac \
   --kernel .macos-hvf/Image \
   --initrd .macos-hvf/base-arm64.cpio \
-  --memory-mib 1024 \
+  --memory-mib 1536 \
   --program /path/to/my-workload \
+  --program-follow \
   --scenario default \
   --seed 1 --jobs 4 --time-budget 30m
 

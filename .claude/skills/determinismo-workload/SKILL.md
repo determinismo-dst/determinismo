@@ -271,14 +271,57 @@ Use the SDK of the service's language (`sdk/c`, `sdk/python`, `sdk/java` with th
 `sdk/clojure`): assertions are cataloged as the code loads, so one that never runs is reported
 too. Messages are literals: they are the property's identity.
 
-## Build and run
+## Build, serve, and hot-reload (`serve` + `program_follow` + `strategy_follow`)
 
-Add the program to `build.zig`'s `programs`, then on the host with KVM:
+- **Verify coverage instrumentation before launching:** for native targets (C/C++/Rust/Zig/jank),
+  confirm the built node binary is compiled with `-fsanitize-coverage=trace-pc-guard` and links
+  `libvoidstar.so` (check `strings <binary>` for `__sanitizer_cov_trace_pc_guard` and
+  `libvoidstar.so`), or Go-Explore will have zero code-coverage guidance.
+- **Always launch explorations through `determinismo serve` (NOT standalone `explore`)** so the
+  live web UI (`http://127.0.0.1:7878`), DuckDB store, automatic failure snapshots & causality
+  analysis, interactive guest nREPL sessions, and live hot-reload are all available from branch 0:
 
+```sh
+# 1. Start serve with the UI + failure snapshots & analysis:
+determinismo serve \
+  --listen 127.0.0.1:7878 \
+  --data ~/.determinismo \
+  --ui src/ui/index.html \
+  --failure-snapshots --failure-analysis \
+  --kernel <vmlinuz> --initrd <base.cpio> --memory-mib 1536
+
+# 2. Submit the run with BOTH program_follow and strategy_follow enabled:
+curl -s -X POST http://127.0.0.1:7878/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "program": "/abs/path/to/<workload-binary>",
+    "scenario": "<scenario>",
+    "strategy": "tcp://127.0.0.1:9100",
+    "program_follow": true,
+    "strategy_follow": true,
+    "jobs": 6,
+    "time_budget": "1h",
+    "verify_replays": 5
+  }'
 ```
+
+- **Live workload hot-reload (`"program_follow": true`, CLI `--program-follow`):**
+  Rebuilding a Zig test binary (`zig build -Drelease`), repacking a Clojure workload
+  (`det-program-pack`), or uploading via `PUT /programs/<name>` hot-swaps `/run/det/program` and
+  refreshes `/run/det/commands.json` into subsequent **root and mid-timeline branches** without
+  rebooting setup. For packed Clojure workloads, `det-agent` automatically `load-file`s the
+  updated `.clj` sources into the warm guest nREPL server (port from `:ready {:tcp ...}`). Every
+  branch tape records the exact content-hashed binary for bit-for-bit deterministic replay.
+- **Live strategy hot-reload (`"strategy_follow": true` or TCP strategy daemon):**
+  Re-uploading a strategy (`PUT /strategies/<name>`) or editing a live TCP strategy's config
+  (e.g. `strategy_live.clj`) takes effect on the next generation/timeline without dropping the
+  Go-Explore tree or archive.
+
+For a quick local Zig CLI smoke check (exit 0: all passed; 3: some failed — then use the
+`determinismo-debug` skill):
+
+```sh
 zig build -Drelease
 determinismo explore --kernel ... --initrd ... --program zig-out/bin/<name> \
-  --scenario <scenario> --seed 1 --branches 32
+  --program-follow --scenario <scenario> --seed 1 --branches 32
 ```
-
-Exit 0: all passed; 3: some failed (then use the `determinismo-debug` skill).

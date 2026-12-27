@@ -116,6 +116,13 @@ next timelines while running ones keep theirs. Each timeline's tape says the plu
 (its header's `strategy`, the kept copies by hash): what made its decisions, whichever upload
 it was (e2e `strategy-follow`).
 
+Similarly, `"program_follow": true` (explore's `--program-follow`, or uploaded test programs via
+`PUT /programs/<name>` named as `@<name>`) hot-swaps `/run/det/program` and refreshes
+`/run/det/commands.json` for subsequent root and mid-timeline branches without rebooting setup
+(reloading packed Clojure workloads via standard nREPL `load-file` into the warm client JVM, or
+running `--describe` for native Zig binaries), recording the exact content-hashed binary in each
+branch tape for deterministic replay.
+
 A run keeps the upload it names by content, as it keeps its program: its request says
 `strategy_asked` (`@decide_named node.start_draw 7`) and the kept copy
 (`artifacts/<hash>-decide_named`, the hash serve answered the upload with). A later upload under
