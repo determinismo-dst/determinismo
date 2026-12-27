@@ -707,6 +707,7 @@ fn kill_locked(name: []const u8) !void {
         // cgroup after a kill, frozen there by a crash, and one kill never reached it (Galera's
         // trial run 426: the fault injector held 30 s, the crash given up, twice).
         try file_write(paths.cgroup_kill, "1");
+        if (wait_poll_hook) |hook| hook();
         if (!try cgroup_populated(&paths)) break;
         sleep_ns(poll_interval_ns);
     } else return error.NodeDidNotStop;
@@ -3436,6 +3437,13 @@ fn stopping_at(marker: [:0]const u8, cgroup: []const u8) ?linux.pid_t {
     return pid;
 }
 
+/// Optional hook called on each poll iteration while waiting for a node's processes to exit
+/// (`kill_locked`, `stopping_wait_at`, `stop_end`). `det-faults` uses this to reap/detach pending
+/// ptrace-seized threads: a thread whose `thread_pause` ended while blocked in a kernel wait (e.g.
+/// `sync_stall`) remains traced by `det-faults` (`TracerPid`), and once killed/exited stays a
+/// zombie that `det-init` cannot reap until `det-faults` calls `wait4` on it.
+pub var wait_poll_hook: ?*const fn () void = null;
+
 /// How long a start waits for a stopping process: past any stop's grace (3 s: a stop fault's,
 /// an upgrade's), whose owner kills it then (stop_end).
 const stopping_wait_ns_max = 30 * std.time.ns_per_s;
@@ -3448,7 +3456,9 @@ fn stopping_wait(name: []const u8) !void {
 
 fn stopping_wait_at(marker: [:0]const u8, cgroup: []const u8, wait_ns_max: u64) !void {
     var waited_ns: u64 = 0;
-    while (stopping_at(marker, cgroup) != null) : (waited_ns += poll_interval_ns) {
+    while (true) : (waited_ns += poll_interval_ns) {
+        if (wait_poll_hook) |hook| hook();
+        if (stopping_at(marker, cgroup) == null) return;
         if (waited_ns >= wait_ns_max) return error.StillStopping;
         sleep_ns(poll_interval_ns);
     }
@@ -3505,6 +3515,7 @@ test "the process a stop signalled is the node's while it lives, and a start wai
 /// driver had started the node again meanwhile: a kill of a running node the faults drawn never
 /// asked for.
 pub fn stop_end(name: []const u8) !void {
+    if (wait_poll_hook) |hook| hook();
     const pid = stopping(name) orelse return;
     // A pidfd holds that very process (as stop_signal's).
     const pidfd = linux.pidfd_open(pid, 0);
@@ -3513,6 +3524,7 @@ pub fn stop_end(name: []const u8) !void {
     if (stopping(name) != pid) return;
     _ = linux.pidfd_send_signal(@intCast(pidfd), .KILL, null, 0);
     for (0..stop_attempts_max) |_| {
+        if (wait_poll_hook) |hook| hook();
         if (stopping(name) != pid) return;
         sleep_ns(poll_interval_ns);
     }

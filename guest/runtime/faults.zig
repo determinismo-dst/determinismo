@@ -338,6 +338,7 @@ pub fn main(init: std.process.Init) !void {
     _ = linux.sigaction(.TERM, &action, null);
 
     control_open();
+    nodes.wait_poll_hook = release_pending_poll;
     system_active = &system;
     arena_active = arena;
     sdk.event("faults_start", .{ .faults = count });
@@ -2274,7 +2275,9 @@ fn node_end(system: *const schema.System, slot: *?NodeFault) void {
             // node again meanwhile has its own incarnation there, which the cgroup's emptiness
             // waited on and its kill took (nodes.stop_end).
             if (fault.grace_end_ns) |grace_end_ns| {
-                while (nodes.stopping(name) != null and monotonic_ns() < grace_end_ns) {
+                while (monotonic_ns() < grace_end_ns) {
+                    threads_release_pending(0);
+                    if (nodes.stopping(name) == null) break;
                     nodes.sleep_ns(stop_exit_poll_ns);
                 }
                 nodes.stop_end(name) catch {};
@@ -3412,9 +3415,11 @@ fn thread_stop(applied: *const Applied, fault: *NodeFault) !void {
 
 /// Whether a thread of process `pid` is still seized from an earlier pause.
 fn thread_pending_in(pid: linux.pid_t) bool {
-    for (threads_pending[0..threads_pending_count]) |tid| {
+    threads_pending_lock_take();
+    defer threads_pending_lock.unlock();
+    for (threads_pending[0..threads_pending_count]) |entry| {
         var path_buffer: [48]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/task/{d}", .{ pid, tid }, 0) catch continue;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/task/{d}", .{ pid, entry.tid }, 0) catch continue;
         if (linux.errno(linux.access(path, linux.F_OK)) == .SUCCESS) return true;
     }
     return false;
@@ -3450,32 +3455,52 @@ fn detached(tid: linux.pid_t) bool {
 }
 
 /// Threads paused whose pause ended before they stopped: detached once they do (a seized thread
-/// is detached only stopped), each pass of the injector's loop (threads_release_pending).
-var threads_pending: [threads_pending_max]linux.pid_t = undefined;
+/// is detached only stopped), each pass of the injector's loop (`threads_release_pending`) and on
+/// every poll while waiting for a node's processes to exit (`nodes.wait_poll_hook`).
+const PendingThread = struct { tid: linux.pid_t, stopped: bool };
+var threads_pending_lock: std.atomic.Mutex = .unlocked;
+var threads_pending: [threads_pending_max]PendingThread = undefined;
 var threads_pending_count: u32 = 0;
 const threads_pending_max = 64;
+
+fn threads_pending_lock_take() void {
+    while (!threads_pending_lock.tryLock()) {
+        const pause: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = linux.nanosleep(&pause, null);
+    }
+}
+
+fn release_pending_poll() void {
+    threads_release_pending(0);
+}
 
 fn thread_release(tid: linux.pid_t, stopped: bool) void {
     // Its event first (tracee_event): an exit reaped, a stop consumed. A detach that fails is a
     // thread killed since it stopped: pending, reaped once it is a zombie.
-    switch (tracee_event(tid)) {
+    const ev = tracee_event(tid);
+    const is_stopped = stopped or (ev == .stopped);
+    switch (ev) {
         .gone => return,
         .stopped => if (detached(tid)) return,
         .none => if (stopped and detached(tid)) return,
     }
-    if (threads_pending_count == threads_pending_max) {
-        // Never expected (one pause a node at a time): waited for rather than left stopped,
-        // until it is detached or reaped.
-        while (true) {
-            var status: i32 = 0;
-            const result = linux.wait4(tid, &status, wait_all, null);
-            if (linux.errno(result) == .INTR) continue;
-            if (linux.errno(result) != .SUCCESS or !linux.W.IFSTOPPED(@bitCast(status))) return;
-            if (detached(tid)) return;
-        }
+    threads_pending_lock_take();
+    if (threads_pending_count < threads_pending_max) {
+        threads_pending[threads_pending_count] = .{ .tid = tid, .stopped = is_stopped };
+        threads_pending_count += 1;
+        threads_pending_lock.unlock();
+        return;
     }
-    threads_pending[threads_pending_count] = tid;
-    threads_pending_count += 1;
+    threads_pending_lock.unlock();
+    // Never expected (one pause a node at a time): waited for rather than left stopped,
+    // until it is detached or reaped.
+    while (true) {
+        var status: i32 = 0;
+        const result = linux.wait4(tid, &status, wait_all, null);
+        if (linux.errno(result) == .INTR) continue;
+        if (linux.errno(result) != .SUCCESS or !linux.W.IFSTOPPED(@bitCast(status))) return;
+        if (detached(tid)) return;
+    }
 }
 
 test thread_release {
@@ -3532,18 +3557,22 @@ fn release_case_thread(fd: i32) void {
 fn threads_release_pending(wait_ns: u64) void {
     const deadline_ns = monotonic_ns() + wait_ns;
     while (true) {
+        threads_pending_lock_take();
         var kept: u32 = 0;
-        for (threads_pending[0..threads_pending_count]) |tid| {
-            const released = switch (tracee_event(tid)) {
+        for (threads_pending[0..threads_pending_count]) |entry| {
+            const ev = tracee_event(entry.tid);
+            const is_stopped = entry.stopped or (ev == .stopped);
+            const released = switch (ev) {
                 .gone => true,
-                .stopped => detached(tid),
-                .none => false,
+                .stopped => detached(entry.tid),
+                .none => is_stopped and detached(entry.tid),
             };
             if (released) continue;
-            threads_pending[kept] = tid;
+            threads_pending[kept] = .{ .tid = entry.tid, .stopped = is_stopped };
             kept += 1;
         }
         threads_pending_count = kept;
+        threads_pending_lock.unlock();
         if (kept == 0 or monotonic_ns() >= deadline_ns) return;
         sleep_ns(std.time.ns_per_ms);
     }
