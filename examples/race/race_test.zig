@@ -258,12 +258,15 @@ fn held_crowd(s: *System.Scenario) void {
     s.singleton_driver("hold", hold_crowd);
 }
 
+/// The register of a function's first argument: the C calling convention's on x86-64, ARM64's.
+const first_argument = if (@import("builtin").cpu.arch == .aarch64) "x0" else "rdi";
+
 /// race_crowd.zig's threads that call `visit` with the held argument, all at once.
 const crowd_marked = 8;
 
 fn hold_crowd(context: *System.Context) !void {
     sdk.sleep_ms(200 + sdk.random_below(800));
-    const hold = try context.nodes.race.hold(&.{ "race_crowd.visit", "--arg", "rdi=0x3e8", "--every" }, 10_000);
+    const hold = try context.nodes.race.hold(&.{ "race_crowd.visit", "--arg", first_argument ++ "=0x3e8", "--every" }, 10_000);
     if (!hold.armed()) {
         hold.release();
         return error.NotArmed;

@@ -44,9 +44,13 @@
 //! on), `{"held":<tid>,"point":<n>}` as it holds one, `{"released":<tid>,"point":<n>}` as it lets
 //! one go, and `{"held":null}` (exit 1) when none came within the timeout (10 s of virtual time
 //! by default, in whole seconds). The process's threads are seized (ptrace, new ones followed),
-//! each entry's first byte a software breakpoint (int3) written through /proc/<pid>/mem; at the
-//! end every thread is stopped, the bytes restored and each thread detached. Deterministic as the
-//! guest is.
+//! each entry's first instruction a software breakpoint (int3's byte on x86-64, a whole `brk` on
+//! ARM64) written through /proc/<pid>/mem; at the end every thread is stopped, the instructions
+//! restored and each thread detached. Deterministic as the guest is.
+//!
+//! On an ARM64 guest (Apple Silicon) `--arg` and its kin name x0 to x30 (Go's ABIInternal: x0 to
+//! x15 in order, a method's receiver first; AAPCS64: x0 to x7), and an entry's return address is
+//! the link register's, not the stack's.
 const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
@@ -60,6 +64,9 @@ const ptrace_cont = 7;
 const ptrace_singlestep = 9;
 const ptrace_getregs = 12;
 const ptrace_setregs = 13;
+const ptrace_getregset = 0x4204;
+const ptrace_setregset = 0x4205;
+const note_prstatus = 1; // NT_PRSTATUS: the general registers.
 const ptrace_detach = 17;
 const ptrace_seize = 0x4206;
 const ptrace_interrupt = 0x4207;
@@ -69,7 +76,13 @@ const ptrace_event_stop = 128;
 const wait_all = 0x40000000; // __WALL: threads too.
 const wait_no_hang = 1; // WNOHANG
 const signal_trap = 5;
-const int3: u8 = 0xcc;
+const arm64 = @import("builtin").cpu.arch == .aarch64;
+/// The breakpoint instruction: int3, which a thread stops just after, or `brk #0`, which it stops
+/// at. ARM64's instructions are 4 bytes: int3's one byte there made another instruction of the
+/// entry, which trapped nowhere we looked (every hold on macOS armed and never held).
+const breakpoint: Instruction = if (arm64) .{ 0x00, 0x00, 0x20, 0xd4 } else .{0xcc};
+const Instruction = if (arm64) [4]u8 else [1]u8;
+const breakpoint_stop_offset = if (arm64) 0 else breakpoint.len;
 const processes_max = 1024;
 const threads_max = 1024;
 const frames_max = 32;
@@ -78,16 +91,50 @@ const threads_held_max = 64;
 /// The longest text an `--arg-field` compares.
 const field_text_max = 256;
 
-/// struct user_regs_struct: 27 registers.
-const Regs = [27]u64;
-const rbp_index = 4;
-/// Go's ABIInternal keeps the running goroutine (its g) in r14.
-const r14_index = 1;
-const rip_index = 16;
-const rsp_index = 19;
+/// x86-64's struct user_regs_struct: 27 registers. ARM64's struct user_pt_regs: x0 to x30, sp, pc
+/// and pstate.
+const Regs = [if (arm64) 34 else 27]u64;
+/// The frame pointer: rbp, x29. A frame's record is the same on both: the caller's frame pointer,
+/// then the return address.
+const frame_index = if (arm64) 29 else 4;
+/// Go's ABIInternal keeps the running goroutine (its g) in r14, in x28 on ARM64.
+const g_index = if (arm64) 28 else 1;
+const pc_index = if (arm64) 32 else 16;
+const sp_index = if (arm64) 31 else 19;
+/// ARM64's link register: the return address at a function's entry.
+const link_index = 30;
+/// An ARM64 user address's bits: a return address signed on the stack (pointer authentication)
+/// has its signature above them.
+const address_mask: u64 = if (arm64) (1 << 48) - 1 else std.math.maxInt(u64);
 
-/// The registers `--arg` names, by their index in user_regs_struct.
-const register_names = [_]struct { name: []const u8, index: u8 }{
+/// A stopped thread's general registers; false when it has none to give (gone, not stopped).
+fn regs_read(tid: linux.pid_t, regs: *Regs) bool {
+    if (!arm64) return linux.errno(linux.ptrace(ptrace_getregs, tid, 0, @intFromPtr(regs), 0)) == .SUCCESS;
+    var vector: std.posix.iovec = .{ .base = @ptrCast(regs), .len = @sizeOf(Regs) };
+    const result = linux.ptrace(ptrace_getregset, tid, note_prstatus, @intFromPtr(&vector), 0);
+    return linux.errno(result) == .SUCCESS and vector.len == @sizeOf(Regs);
+}
+
+fn regs_write(tid: linux.pid_t, regs: *const Regs) void {
+    if (!arm64) {
+        _ = linux.ptrace(ptrace_setregs, tid, 0, @intFromPtr(regs), 0);
+        return;
+    }
+    const vector: std.posix.iovec_const = .{ .base = @ptrCast(regs), .len = @sizeOf(Regs) };
+    _ = linux.ptrace(ptrace_setregset, tid, note_prstatus, @intFromPtr(&vector), 0);
+}
+
+const Register = struct { name: []const u8, index: u8 };
+
+/// The registers `--arg` names, by their index in Regs.
+const register_names = if (arm64) register_names_arm64 else register_names_x86_64;
+const register_names_arm64 = names: {
+    @setEvalBranchQuota(20_000);
+    var names: [31]Register = undefined;
+    for (0..names.len) |index| names[index] = .{ .name = std.fmt.comptimePrint("x{d}", .{@as(comptime_int, index)}), .index = index };
+    break :names names;
+};
+const register_names_x86_64 = [_]Register{
     .{ .name = "r15", .index = 0 },  .{ .name = "r14", .index = 1 },  .{ .name = "r13", .index = 2 },
     .{ .name = "r12", .index = 3 },  .{ .name = "rbp", .index = 4 },  .{ .name = "rbx", .index = 5 },
     .{ .name = "r11", .index = 6 },  .{ .name = "r10", .index = 7 },  .{ .name = "r9", .index = 8 },
@@ -238,7 +285,7 @@ pub fn parse(node: []const u8, function: []const u8, rest: []const []const u8) !
     }
     for (options.points[0..options.count]) |point| {
         const spec = try spec_parse(point.function);
-        // `--direct` names the entry's own caller: no return address is at rsp inside a function.
+        // `--direct` names the entry's own caller: known at the entry alone, not inside a function.
         if (point.direct and !spec.at_entry()) return error.Usage;
     }
     return options;
@@ -358,16 +405,16 @@ fn on_alarm(_: linux.SIG) callconv(.c) void {
 /// SIGCHLD (a tracee stopped or exited): only to wake the wait below.
 fn on_child(_: linux.SIG) callconv(.c) void {}
 
-/// x86-64's longest instruction.
-const instruction_size_max = 15;
+/// x86-64's longest instruction; every one of ARM64's.
+const instruction_size_max = if (arm64) 4 else 15;
 
 const Point = struct {
     /// Its breakpoint's address: the function's entry, or an instruction inside it (Spec).
     entry: u64,
-    /// At the function's entry: its return address is at rsp (inside it, only the frame
-    /// pointers' chain names callers).
+    /// At the function's entry: its return address is at rsp, or in x30 (inside it, only the
+    /// frame pointers' chain names callers).
     at_entry: bool = true,
-    original: u8,
+    original: Instruction,
     caller: ?[2]u64,
     arg: ?Arg,
     field: ?FieldMatch = null,
@@ -382,13 +429,13 @@ const Point = struct {
     /// With `every`, the threads held besides `held` (the first), until the end.
     others: [threads_held_max]linux.pid_t = undefined,
     others_count: u32 = 0,
-    /// Held once and let go: the point is done (its byte stays restored).
+    /// Held once and let go: the point is done (its instruction stays restored).
     done: bool = false,
     /// A thread stepped over the entry (let go, or not one to hold) whose step went into a
     /// signal handler instead (a signal pending, as Go's preemption leaves on a thread held a
     /// while): back at the entry from the handler it is stepped over again, never held.
     passing: ?linux.pid_t = null,
-    /// In a Go process, the passing thread's goroutine (r14): Go's preemption handler can return
+    /// In a Go process, the passing thread's goroutine (its g): Go's preemption handler can return
     /// through asyncPreempt and the goroutine go on on another thread, back at the entry there
     /// (a raft walk's late write: 42 of 42 misses, a second thread held as the first went into
     /// its handler; jtl-data run 12's `hold` events).
@@ -400,7 +447,7 @@ const Hold = struct {
     memory: linux.fd_t,
     /// For its events (`hold`): what it did, in the timeline beside the nodes' own.
     node: []const u8 = "",
-    /// A Go process (runtime.main defined): a passing goroutine is known by its g (r14).
+    /// A Go process (runtime.main defined): a passing goroutine is known by its g (g_index).
     go: bool = false,
     points: [points_max]Point = undefined,
     count: u32 = 0,
@@ -434,10 +481,10 @@ const Hold = struct {
         }
     }
 
-    fn byte_write(hold: *Hold, address: u64, byte: u8) bool {
-        const bytes = [1]u8{byte};
-        const result = linux.pwrite(hold.memory, &bytes, 1, @bitCast(address));
-        return linux.errno(result) == .SUCCESS and result == 1;
+    /// The kernel keeps the instruction cache coherent with a write through /proc/<pid>/mem.
+    fn instruction_write(hold: *Hold, address: u64, instruction: Instruction) bool {
+        const result = linux.pwrite(hold.memory, &instruction, instruction.len, @bitCast(address));
+        return linux.errno(result) == .SUCCESS and result == instruction.len;
     }
 
     fn word_read(hold: *const Hold, address: u64) ?u64 {
@@ -482,16 +529,17 @@ const Hold = struct {
         }
     }
 
-    /// The point whose breakpoint a thread stopped at (its rip just after the int3), if any.
-    fn point_at(hold: *Hold, rip: u64) ?u32 {
+    /// The point whose breakpoint a thread stopped at (its program counter just after an int3,
+    /// at a brk), if any.
+    fn point_at(hold: *Hold, pc: u64) ?u32 {
         for (hold.points[0..hold.count], 0..) |point, index| {
-            if (rip == point.entry + 1) return @intCast(index);
+            if (pc == point.entry + breakpoint_stop_offset) return @intCast(index);
         }
         return null;
     }
 
     /// Whether a thread at a point's entry is one to hold: its argument register, then a return
-    /// address into the caller on its stack ([rsp] at the entry, then the frame pointers').
+    /// address into the caller ([rsp] or x30 at the entry, then the frame pointers').
     fn matches(hold: *const Hold, point: *const Point, regs: *const Regs) bool {
         if (point.arg) |arg| {
             if (regs[arg.index] != arg.value) return false;
@@ -504,15 +552,15 @@ const Hold = struct {
         }
         const range = point.caller orelse return true;
         if (point.at_entry) {
-            const first = hold.word_read(regs[rsp_index]) orelse return false;
+            const first = if (arm64) regs[link_index] else hold.word_read(regs[sp_index]) orelse return false;
             if (returns_into(first, range[0], range[1])) return true;
             if (point.direct) return false;
         }
-        var frame = regs[rbp_index];
+        var frame = regs[frame_index];
         for (0..frames_max) |_| {
             if (frame == 0) return false;
             const returned = hold.word_read(frame + 8) orelse return false;
-            if (returns_into(returned, range[0], range[1])) return true;
+            if (returns_into(returned & address_mask, range[0], range[1])) return true;
             const next = hold.word_read(frame) orelse return false;
             if (next <= frame) return false; // Stacks grow down: callers' frames are higher.
             frame = next;
@@ -525,10 +573,10 @@ const Hold = struct {
     /// whose byte is already restored, back to the entry and on.
     fn hit(hold: *Hold, tid: linux.pid_t, index: u32, regs: *Regs) void {
         const point = &hold.points[index];
-        regs[rip_index] = point.entry;
-        _ = linux.ptrace(ptrace_setregs, tid, 0, @intFromPtr(regs), 0);
+        regs[pc_index] = point.entry;
+        regs_write(tid, regs);
         const same_thread = point.passing != null and point.passing.? == tid;
-        const same_goroutine = hold.go and point.passing_g != 0 and regs[r14_index] == point.passing_g;
+        const same_goroutine = hold.go and point.passing_g != 0 and regs[g_index] == point.passing_g;
         if (same_thread or same_goroutine) {
             point.passing = null;
             point.passing_g = 0;
@@ -560,7 +608,7 @@ const Hold = struct {
         }
         if (point.held == null and !point.done and hold.matches(point, regs)) {
             point.held = tid;
-            if (hold.byte_write(point.entry, point.original)) point.inserted = false;
+            if (hold.instruction_write(point.entry, point.original)) point.inserted = false;
             out("{{\"held\":{d},\"point\":{d}}}\n", .{ tid, index });
             hold.note("held", index, tid, 0);
             return; // Left stopped.
@@ -599,8 +647,7 @@ const Hold = struct {
             var signal: u32 = 0;
             if (event == 0 and stop == signal_trap) {
                 var regs: Regs = undefined;
-                const read = linux.errno(linux.ptrace(ptrace_getregs, other, 0, @intFromPtr(&regs), 0)) == .SUCCESS;
-                if (read and hold.point_at(regs[rip_index]) != null) {
+                if (regs_read(other, &regs) and hold.point_at(regs[pc_index]) != null) {
                     // A hit not seen yet: left stopped for the main loop, which takes it first.
                     hold.queue(other);
                     continue;
@@ -628,7 +675,7 @@ const Hold = struct {
         var paused: Paused = .{};
         hold.others_stop(tid, &paused);
         defer others_resume(&paused);
-        if (!hold.byte_write(point.entry, point.original)) return;
+        if (!hold.instruction_write(point.entry, point.original)) return;
         point.inserted = false;
         hold.step_over(tid, point);
     }
@@ -656,15 +703,15 @@ const Hold = struct {
         if (signal != 0 and !gone) {
             // Past the entry's instruction (within the function's first bytes), or in a handler.
             var regs: Regs = undefined;
-            const read = linux.errno(linux.ptrace(ptrace_getregs, tid, 0, @intFromPtr(&regs), 0)) == .SUCCESS;
-            const past = read and regs[rip_index] > point.entry and regs[rip_index] <= point.entry + instruction_size_max;
+            const read = regs_read(tid, &regs);
+            const past = read and regs[pc_index] > point.entry and regs[pc_index] <= point.entry + instruction_size_max;
             if (!past) {
                 point.passing = tid;
-                point.passing_g = if (read and hold.go) regs[r14_index] else 0;
+                point.passing_g = if (read and hold.go) regs[g_index] else 0;
             }
             hold.note(if (past) "stepped_signal" else "into_handler", hold.index_of(point), tid, @intCast(signal));
         }
-        if (hold.byte_write(point.entry, int3)) point.inserted = true;
+        if (hold.instruction_write(point.entry, breakpoint)) point.inserted = true;
         _ = linux.ptrace(ptrace_cont, tid, 0, 0, 0);
     }
 
@@ -673,7 +720,7 @@ const Hold = struct {
         const point = &hold.points[index];
         if (!point.later) return;
         point.later = false;
-        if (hold.byte_write(point.entry, int3)) point.inserted = true;
+        if (hold.instruction_write(point.entry, breakpoint)) point.inserted = true;
         out("{{\"armed_point\":{d}}}\n", .{index});
         hold.note("armed", index, 0, 0);
     }
@@ -720,14 +767,14 @@ const Hold = struct {
                 if (!linux.W.IFSTOPPED(@bitCast(status))) continue;
             }
             var regs: Regs = undefined;
-            if (linux.errno(linux.ptrace(ptrace_getregs, tid, 0, @intFromPtr(&regs), 0)) != .SUCCESS) continue;
-            if (hold.point_at(regs[rip_index])) |index| {
-                regs[rip_index] = hold.points[index].entry;
-                _ = linux.ptrace(ptrace_setregs, tid, 0, @intFromPtr(&regs), 0);
+            if (!regs_read(tid, &regs)) continue;
+            if (hold.point_at(regs[pc_index])) |index| {
+                regs[pc_index] = hold.points[index].entry;
+                regs_write(tid, &regs);
             }
         }
         for (hold.points[0..hold.count], 0..) |*point, index| {
-            if (point.inserted and hold.byte_write(point.entry, point.original)) point.inserted = false;
+            if (point.inserted and hold.instruction_write(point.entry, point.original)) point.inserted = false;
             if (point.held) |tid| out("{{\"released\":{d},\"point\":{d}}}\n", .{ tid, index });
         }
         for (hold.tids[0..hold.threads]) |tid| _ = linux.ptrace(ptrace_detach, tid, 0, 0, 0);
@@ -850,10 +897,12 @@ pub fn run(arena: std.mem.Allocator, options: Options) !u8 {
                 else => return error.UnknownField,
             };
         }
-        var original: [1]u8 = undefined;
-        if (linux.pread(hold.memory, &original, 1, @bitCast(address)) != 1) return error.Memory;
-        assert(original[0] != int3);
-        hold.points[hold.count] = .{ .entry = address, .at_entry = spec.at_entry(), .original = original[0], .caller = caller, .arg = asked.arg, .field = field, .string = asked.string, .repeat = asked.repeat, .every = asked.every, .direct = asked.direct, .later = asked.later };
+        // An instruction's first byte: ARM64's are aligned, and an offset may be any number.
+        if (arm64 and address % breakpoint.len != 0) return error.OffsetOutsideFunction;
+        var original: Instruction = undefined;
+        if (linux.pread(hold.memory, &original, original.len, @bitCast(address)) != original.len) return error.Memory;
+        assert(!std.mem.eql(u8, &original, &breakpoint));
+        hold.points[hold.count] = .{ .entry = address, .at_entry = spec.at_entry(), .original = original, .caller = caller, .arg = asked.arg, .field = field, .string = asked.string, .repeat = asked.repeat, .every = asked.every, .direct = asked.direct, .later = asked.later };
         hold.count += 1;
     }
 
@@ -902,7 +951,7 @@ pub fn run(arena: std.mem.Allocator, options: Options) !u8 {
     var inserted: u32 = 0;
     for (hold.points[0..hold.count]) |*point| {
         if (point.later) continue; // Armed by `arm <point>`.
-        if (hold.byte_write(point.entry, int3)) {
+        if (hold.instruction_write(point.entry, breakpoint)) {
             point.inserted = true;
             inserted += 1;
         }
@@ -945,8 +994,8 @@ pub fn run(arena: std.mem.Allocator, options: Options) !u8 {
         const queued = if (serve_queue) hold.dequeue() else null;
         if (queued) |tid| {
             var regs: Regs = undefined;
-            if (linux.errno(linux.ptrace(ptrace_getregs, tid, 0, @intFromPtr(&regs), 0)) == .SUCCESS) {
-                if (hold.point_at(regs[rip_index])) |index| {
+            if (regs_read(tid, &regs)) {
+                if (hold.point_at(regs[pc_index])) |index| {
                     hold.hit(tid, index, &regs);
                     continue;
                 }
@@ -982,8 +1031,8 @@ pub fn run(arena: std.mem.Allocator, options: Options) !u8 {
         }
         if (stop == signal_trap and event == 0) {
             var regs: Regs = undefined;
-            if (linux.errno(linux.ptrace(ptrace_getregs, tid, 0, @intFromPtr(&regs), 0)) == .SUCCESS) {
-                if (hold.point_at(regs[rip_index])) |index| {
+            if (regs_read(tid, &regs)) {
+                if (hold.point_at(regs[pc_index])) |index| {
                     hold.hit(tid, index, &regs);
                     continue;
                 }
@@ -1005,8 +1054,12 @@ test returns_into {
     try std.testing.expect(!returns_into(0x1101, 0x1000, 0x1100));
 }
 
+/// Two registers' names for the tests, whatever the guest's architecture.
+const test_register = if (arm64) "x1" else "rbx";
+const test_register_other = if (arm64) "x2" else "rsi";
+
 test parse {
-    const options = try parse("raft-node-1", "f", &.{ "--caller", "g", "--every", "--and", "h", "--repeat", "--arg", "rbx=0x18", "--timeout-ms", "2500" });
+    const options = try parse("raft-node-1", "f", &.{ "--caller", "g", "--every", "--and", "h", "--repeat", "--arg", test_register ++ "=0x18", "--timeout-ms", "2500" });
     try std.testing.expect(!options.points[0].repeat and options.points[1].repeat);
     const later = try parse("raft-node-1", "f", &.{ "--and", "g", "--later", "--repeat" });
     try std.testing.expect(!later.points[0].later and later.points[1].later and later.points[1].repeat);
@@ -1017,7 +1070,7 @@ test parse {
     try std.testing.expectEqualStrings("g", options.points[0].caller.?);
     try std.testing.expect(options.points[0].arg == null);
     try std.testing.expectEqualStrings("h", options.points[1].function);
-    try std.testing.expectEqual(@as(u8, 5), options.points[1].arg.?.index);
+    try std.testing.expectEqual(register_index(test_register).?, options.points[1].arg.?.index);
     try std.testing.expectEqual(@as(u64, 24), options.points[1].arg.?.value);
     try std.testing.expectEqual(@as(u64, 2500), options.timeout_ms);
     try std.testing.expectError(error.UnknownRegister, parse("n", "f", &.{ "--arg", "xmm0=1" }));
@@ -1062,25 +1115,25 @@ test spec_parse {
 }
 
 test arg_field_parse {
-    const options = try parse("n", "github.com/hashicorp/raft.(*Raft).replicateTo", &.{ "--arg-field", "rbx:github.com/hashicorp/raft.followerReplication:peer.Address=10.0.0.5:8300" });
+    const options = try parse("n", "github.com/hashicorp/raft.(*Raft).replicateTo", &.{ "--arg-field", test_register ++ ":github.com/hashicorp/raft.followerReplication:peer.Address=10.0.0.5:8300" });
     const field = options.points[0].field.?;
-    try std.testing.expectEqual(@as(u8, 5), field.index);
+    try std.testing.expectEqual(register_index(test_register).?, field.index);
     try std.testing.expectEqualStrings("github.com/hashicorp/raft.followerReplication", field.type_name);
     try std.testing.expectEqualStrings("peer.Address", field.path);
     try std.testing.expectEqualStrings("10.0.0.5:8300", field.value);
-    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-field", "rbx:T=1" }));
-    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-field", "rbx:T:=1" }));
+    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-field", test_register ++ ":T=1" }));
+    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-field", test_register ++ ":T:=1" }));
     try std.testing.expectError(error.UnknownRegister, parse("n", "f", &.{ "--arg-field", "xmm0:T:a=1" }));
 }
 
 test "a string argument by its registers" {
-    const options = try parse("n", "github.com/hashicorp/raft.(*NetworkTransport).RequestVote", &.{ "--arg-string", "rdi:rsi=raft-node-1:8300" });
+    const options = try parse("n", "github.com/hashicorp/raft.(*NetworkTransport).RequestVote", &.{ "--arg-string", test_register ++ ":" ++ test_register_other ++ "=raft-node-1:8300" });
     const string = options.points[0].string.?;
-    try std.testing.expectEqual(@as(u8, 14), string.pointer);
-    try std.testing.expectEqual(@as(u8, 13), string.length);
+    try std.testing.expectEqual(register_index(test_register).?, string.pointer);
+    try std.testing.expectEqual(register_index(test_register_other).?, string.length);
     try std.testing.expectEqualStrings("raft-node-1:8300", string.value);
-    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-string", "rdi=x" }));
-    try std.testing.expectError(error.UnknownRegister, parse("n", "f", &.{ "--arg-string", "rdi:xmm1=x" }));
+    try std.testing.expectError(error.Usage, parse("n", "f", &.{ "--arg-string", test_register ++ "=x" }));
+    try std.testing.expectError(error.UnknownRegister, parse("n", "f", &.{ "--arg-string", test_register ++ ":xmm1=x" }));
     // Matched against this process's memory: the text's own bytes, then another length.
     const memory = linux.open("/proc/self/mem", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(memory));
@@ -1117,22 +1170,23 @@ test "a field behind a register, matched as its DWARF type reads it" {
     defer _ = linux.close(@intCast(memory));
     const hold: Hold = .{ .pid = linux.getpid(), .memory = @intCast(memory) };
     var regs: Regs = @splat(0);
-    regs[5] = @intFromPtr(&det_hold_test_peer); // rbx
+    const register = register_index(test_register).?;
+    regs[register] = @intFromPtr(&det_hold_test_peer);
     const type_name = "hold.TestPeer";
-    const id = try field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "id", .value = "7" });
+    const id = try field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "id", .value = "7" });
     try std.testing.expect(hold.field_holds(&id, &regs));
-    const other = try field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "id", .value = "8" });
+    const other = try field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "id", .value = "8" });
     try std.testing.expect(!hold.field_holds(&other, &regs));
-    const code = try field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "code", .value = "-3" });
+    const code = try field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "code", .value = "-3" });
     try std.testing.expect(hold.field_holds(&code, &regs));
-    const address = try field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "address", .value = "10.0.0.5:8300" });
+    const address = try field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "address", .value = "10.0.0.5:8300" });
     try std.testing.expect(hold.field_holds(&address, &regs));
-    const elsewhere = try field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "address", .value = "10.0.0.6:8300" });
+    const elsewhere = try field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "address", .value = "10.0.0.6:8300" });
     try std.testing.expect(!hold.field_holds(&elsewhere, &regs));
-    regs[5] = 0;
+    regs[register] = 0;
     try std.testing.expect(!hold.field_holds(&id, &regs)); // A nil receiver: no match.
-    try std.testing.expectError(error.UnknownType, field_match(arena, sections, .{ .index = 5, .type_name = "hold.NoSuchType", .path = "id", .value = "1" }));
-    try std.testing.expectError(error.NoSuchField, field_match(arena, sections, .{ .index = 5, .type_name = type_name, .path = "missing", .value = "1" }));
+    try std.testing.expectError(error.UnknownType, field_match(arena, sections, .{ .index = register, .type_name = "hold.NoSuchType", .path = "id", .value = "1" }));
+    try std.testing.expectError(error.NoSuchField, field_match(arena, sections, .{ .index = register, .type_name = type_name, .path = "missing", .value = "1" }));
 }
 
 test commands_parse {
