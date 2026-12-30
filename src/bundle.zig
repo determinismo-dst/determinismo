@@ -31,6 +31,9 @@ const cpuid_name = "cpuid.txt";
 /// A timeline begins inside at most this many others (tape.zig's chain, a fork's origin).
 const tapes_max = 128;
 const json_max = 64 << 20;
+/// In a run's events/: the path of the system disk it booted (disk 0: the system, the program).
+pub const system_disk_name = "system.disk";
+const is_macos = @import("builtin").os.tag == .macos;
 
 /// What is being written: the bundle's directory, its files, and with a store, the inputs it put
 /// there instead.
@@ -95,8 +98,9 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const u8
     }
     // The guest's CPUID, this host's (a bundle is made where its run was recorded): another CPU
     // model replays the timeline with it, its guest running the code it ran here.
+    // Apple Silicon has no such table: its guest sees the chip's own ID registers.
     var machine_out = machine;
-    if (!cpuid_given) {
+    if (!cpuid_given and !is_macos) {
         var entries: [VM.cpuid_entries_max]kvm.CpuidEntry2 = undefined;
         var msrs: [cpuid.pinned_msrs.len]kvm.MsrEntry = undefined;
         const count = try VM.cpuid_table_host(&entries, &msrs, guest_cpu);
@@ -118,6 +122,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const u8
         return 2;
     }
     try request.object.put(arena, "program", .{ .string = try artifact(arena, io, &bundle, program.string) });
+    // On macOS its native sibling beside it, which runs its host checks (checks.zig).
+    const sibling = try std.fmt.allocPrint(arena, "{s}.macos", .{program.string});
+    if (is_macos) if (cwd.access(io, sibling, .{})) |_| {
+        _ = try artifact(arena, io, &bundle, sibling);
+    } else |_| {};
     // The explorer that ran it (serve keeps it): into artifacts/ too, what replays it exactly.
     if (request.object.get("explorer")) |explorer| if (explorer == .string) {
         try request.object.put(arena, "explorer", .{ .string = try artifact(arena, io, &bundle, explorer.string) });
@@ -159,6 +168,18 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const u8
     }
     try write(arena, io, &bundle, pin_name, try json_text(arena, pin));
 
+    // Its system disk, into the bundle's cache, where a replay looks before it makes one: the
+    // bytes the timeline read, not another mkfs.erofs's, and no mkfs.erofs needed to replay. None
+    // for a run recorded before system.disk was, or whose cache is gone: a replay makes it.
+    const disk_record = try std.fs.path.join(arena, &.{ run_directory, "events", system_disk_name });
+    if (cwd.readFileAlloc(io, disk_record, arena, .limited(4096)) catch null) |disk| {
+        if (cwd.access(io, disk, .{})) |_| {
+            try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ out, "cache", "systems" }));
+            const name = try std.fs.path.join(arena, &.{ "cache", "systems", std.fs.path.basename(disk) });
+            try bundle_input(arena, io, &bundle, disk, name);
+        } else |_| {}
+    }
+
     // The tapes: the timeline's, and those it began inside.
     var tapes: [tapes_max]u32 = undefined;
     var tape_count: usize = 0;
@@ -175,12 +196,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const u8
     const readme = try std.fmt.allocPrint(arena,
         \\Timeline {d} of {s} ({s}, seed {d}, timelines of {s}), recorded by determinismo {s}.
         \\
-        \\Replay it on x86-64 Linux, with determinismo built at that commit and its KVM module loaded
-        \\(infra/host/build-kvm.sh, load-kvm.sh). The guest boots with the recording host's CPUID
-        \\(cpuid.txt, its model below), so it runs the same code; a CPU with every feature that table
-        \\sets can present it (explore refuses one that lacks a feature). Whether retired-branch
-        \\counts, determinismo's clock, agree on another model as they do on the recording one is
-        \\what a first replay there shows (the events hash):
+        \\{s}
         \\
         \\  cd <this directory> && determinismo explore --run . --branch {d}
         \\
@@ -200,7 +216,8 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, arguments: []const [:0]const u8
         timeline,                                  std.fs.path.basename(run_directory),
         fields.scenario orelse "-",                fields.seed orelse 0,
         fields.timeline orelse "their own length", fields.build orelse "(build not recorded)",
-        timeline,                                  try cpu_model(arena, io),
+        replay_where,                              timeline,
+        try cpu_model(arena, io),
     });
     try write(arena, io, &bundle, "README.txt", readme);
     try sums_write(arena, io, &bundle);
@@ -281,8 +298,30 @@ fn sha256_file(io: std.Io, path: []const u8) ![64]u8 {
     return hex;
 }
 
-/// This host's CPU, as /proc/cpuinfo names it (a bundle is made where its run was recorded).
+/// Where a bundle made on this host replays: README.txt's.
+const replay_where = if (is_macos)
+    \\Replay it on an Apple Silicon Mac (macOS 15 or later), with determinismo built at that commit
+    \\(docs/MACOS.md; artifacts/ has the one that recorded it, which needs `brew install duckdb`).
+    \\The guest sees the chip's own ID registers, so another chip than the recording one (below)
+    \\may take other code paths. The events hash of a first replay there shows whether it did:
+else
+    \\Replay it on x86-64 Linux, with determinismo built at that commit and its KVM module loaded
+    \\(infra/host/build-kvm.sh, load-kvm.sh). The guest boots with the recording host's CPUID
+    \\(cpuid.txt, its model below), so it runs the same code; a CPU with every feature that table
+    \\sets can present it (explore refuses one that lacks a feature). Whether retired-branch
+    \\counts, determinismo's clock, agree on another model as they do on the recording one is
+    \\what a first replay there shows (the events hash):
+;
+
+/// This host's CPU, as /proc/cpuinfo names it, or macOS (a bundle is made where its run was
+/// recorded).
 fn cpu_model(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    if (is_macos) {
+        var name: [256]u8 = undefined;
+        var size: usize = name.len;
+        if (std.c.sysctlbyname("machdep.cpu.brand_string", &name, &size, null, 0) != 0) return "unknown";
+        return arena.dupe(u8, std.mem.sliceTo(name[0..size], 0));
+    }
     // Read to its end: /proc files report a size of 0, which a read sized by it takes for empty
     // (every bundle said "Recorded on: " with nothing after, until 2026-11-09).
     const file = std.Io.Dir.cwd().openFile(io, "/proc/cpuinfo", .{}) catch return "unknown";
@@ -457,12 +496,14 @@ fn bundle_carries_inputs(with_injector: bool) !bool {
     const program = try std.fs.path.join(arena, &.{ data, "artifacts", "2222222222222222-bank" });
     const injector = try std.fs.path.join(arena, &.{ data, "artifacts", "3333333333333333", "chaos" });
     const cpuid_path = try std.fs.path.join(arena, &.{ run_directory, "cpuid.txt" });
-    for ([_][]const u8{ kernel, program, injector, cpuid_path }) |path| {
+    const system_disk = try std.fs.path.join(arena, &.{ data, "cache", "systems", "4444444444444444.erofs" });
+    for ([_][]const u8{ kernel, program, injector, cpuid_path, system_disk }) |path| {
         try cwd.createDirPath(io, std.fs.path.dirname(path).?);
         try cwd.writeFile(io, .{ .sub_path = path, .data = std.fs.path.basename(path) });
     }
     try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ run_directory, "events" }));
     try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ run_directory, "tapes" }));
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_directory, "events", system_disk_name }), .data = system_disk });
     try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_directory, "machine.json" }), .data = try std.fmt.allocPrint(arena, "[\"--kernel\",\"{s}\",\"--cpuid\",\"{s}\"]", .{ kernel, cpuid_path }) });
     const request = if (with_injector)
         try std.fmt.allocPrint(arena, "{{\"program\":\"{s}\",\"injectors\":[\"{s}\"],\"seed\":7}}", .{ program, injector })
@@ -483,6 +524,7 @@ fn bundle_carries_inputs(with_injector: bool) !bool {
     const stored = try read(arena, io, out, "STORED");
     var inputs: std.ArrayList([]const u8) = .empty;
     try inputs.append(arena, asked.program.?);
+    try inputs.append(arena, "cache/systems/4444444444444444.erofs"); // Where its replay's cache has it.
     if (asked.injectors) |list| {
         try inputs.appendSlice(arena, list);
         // An injector keeps its name: the system disk hashes each one's name and content.

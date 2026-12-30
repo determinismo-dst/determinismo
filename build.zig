@@ -450,7 +450,24 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const macos_test_step = b.step("macos-test", "Run native macOS unit tests (snapshot overlays, fd_pass)");
+        const macos_test_step = b.step("macos-test", "Run native macOS unit tests (snapshot overlays, fd_pass, bundles)");
+        if (b.modules.get("core_macos")) |mac_core| {
+            const mac_bundle_tests = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/bundle.zig"),
+                    .target = b.graph.host,
+                    .optimize = .Debug,
+                    .imports = &.{.{ .name = "core", .module = mac_core }},
+                }),
+            });
+            const module = mac_bundle_tests.root_module;
+            module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "System/Library/Frameworks" }) });
+            module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "usr/include" }) });
+            module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mac_sdk_path, "usr/lib" }) });
+            module.linkFramework("Hypervisor", .{});
+            module.addCSourceFile(.{ .file = b.path("src/core/hvf_c.c"), .flags = &.{ "-O2", "-Wall" } });
+            macos_test_step.dependOn(&b.addRunArtifact(mac_bundle_tests).step);
+        }
         macos_test_step.dependOn(&b.addRunArtifact(mac_snapshot_tests).step);
         macos_test_step.dependOn(&b.addRunArtifact(mac_fd_pass_tests).step);
     }

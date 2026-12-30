@@ -1914,6 +1914,9 @@ fn system_prepare(
         try cwd.createDirPath(io, directory);
         const pin = try std.fs.path.join(arena, &.{ directory, "system.pin.json" });
         try cwd.copyFile(prepared.pin_path, cwd, pin, io, .{});
+        // Its system disk, which no pin names (the program is in it): what a bundle carries.
+        const disk = try std.fs.path.join(arena, &.{ directory, bundle.system_disk_name });
+        try cwd.writeFile(io, .{ .sub_path = disk, .data = try runs.absolute(arena, prepared.disk_paths[0]) });
     };
     const system_json = prepared.system_json;
     arguments.system = try std.json.parseFromSliceLeaky(std.json.Value, arena, system_json, .{});
