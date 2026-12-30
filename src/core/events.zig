@@ -544,6 +544,7 @@ const platform_events = std.StaticStringMap(void).initComptime(.{
     .{"command_left_out"},
     .{"command_start"},
     .{"command_weight"},
+    .{"commands_refreshed"}, // The composer took a reloaded program's commands (--program-follow).
     .{"composer_done"},
     .{"composer_load"},
     .{"composer_start"},
@@ -652,6 +653,8 @@ const platform_events = std.StaticStringMap(void).initComptime(.{
     .{"nrepl_reply"},
     .{"output_dropped"},
     .{"persist_trace_failed"},
+    .{"program_reload_error"}, // A node that did not reload the changed program (--program-follow).
+    .{"program_swapped"}, // What came of the change as a whole.
     .{"runner_request"},
     .{"runner_session"},
     .{"scenario_end"},
